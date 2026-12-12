@@ -2,6 +2,7 @@ package proxyinabox
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"time"
 
@@ -82,7 +83,8 @@ func Init(configFilePath string) {
 
 func initDB() {
 	var err error
-	DB, err = gorm.Open(sqlite.Open(filepath.Join(DataDir, "proxyinabox.db")))
+	// The default GORM logger logs every missing record with query values; see newDatabaseLogger.
+	DB, err = gorm.Open(sqlite.Open(filepath.Join(DataDir, "proxyinabox.db")), &gorm.Config{Logger: newDatabaseLogger(os.Stdout, Config.Debug)})
 	if err != nil {
 		panic(err)
 	}
