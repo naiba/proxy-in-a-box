@@ -2,7 +2,10 @@ package service
 
 import (
 	"fmt"
+	"io"
 	"net/http"
+	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1073,5 +1076,66 @@ func TestUpsertProxy_ConcurrentWithRecordFailure(t *testing.T) {
 	}
 	if c.ProxyLength() != 0 {
 		t.Errorf("ProxyLength = %d, want 0", c.ProxyLength())
+	}
+}
+
+func captureStdout(t *testing.T, run func()) string {
+	t.Helper()
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("create stdout pipe: %v", err)
+	}
+	original := os.Stdout
+	os.Stdout = writer
+	defer func() { os.Stdout = original }()
+	run()
+	writer.Close()
+	output, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatalf("read captured stdout: %v", err)
+	}
+	return string(output)
+}
+
+func TestRecordFailure_LogsOnlyFirstQuarantine(t *testing.T) {
+	setupTestDB(t)
+	c := newTestCache(t)
+	const ip = "9.9.9.9"
+	c.UpsertProxy(proxyinabox.Proxy{
+		IP: ip, Port: "8080", Protocol: "http",
+		Source: "test", LastVerify: time.Now(),
+	})
+
+	firstQuarantine := captureStdout(t, func() {
+		for i := 0; i < proxyFailureLockThreshold; i++ {
+			c.RecordFailure(ip)
+		}
+	})
+	if got := strings.Count(firstQuarantine, "quarantined for"); got != 1 {
+		t.Fatalf("first quarantine must be logged exactly once, got %d lines: %q", got, firstQuarantine)
+	}
+
+	// A dead proxy is re-verified after every lock period and fails again.
+	repeatedQuarantine := captureStdout(t, func() {
+		for i := 0; i < 5; i++ {
+			c.lockedIPs.Delete(ip) // lock expired
+			if !c.RecordFailure(ip) {
+				t.Fatal("a repeated failure past the threshold must still quarantine the IP")
+			}
+		}
+	})
+	if strings.Contains(repeatedQuarantine, "quarantined for") {
+		t.Fatalf("re-quarantining an already quarantined IP must not be logged again, got %q", repeatedQuarantine)
+	}
+	if !c.IsIPLocked(ip) {
+		t.Error("IP must stay locked after a repeated quarantine")
+	}
+	var b proxyinabox.BlockedIP
+	proxyinabox.DB.First(&b, "ip = ?", ip)
+	if want := proxyFailureLockThreshold + 5; b.ConsecutiveFailures != want {
+		t.Errorf("ConsecutiveFailures = %d, want %d", b.ConsecutiveFailures, want)
+	}
+	if !b.LockedUntil.After(time.Now()) {
+		t.Error("LockedUntil must be renewed by a repeated quarantine")
 	}
 }

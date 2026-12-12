@@ -535,7 +535,12 @@ func (c *MemCache) RecordFailure(ip string) bool {
 		c.proxies.l.Lock()
 		c.removeFromCacheLocked(ip)
 		c.proxies.l.Unlock()
-		fmt.Printf("[PIAB] IP [🔒] %s quarantined for %s after %d consecutive health-check failures\n", ip, proxyFailureLockDuration, b.ConsecutiveFailures)
+		// Dead proxies are re-verified after every lock period and fail again.
+		// Logging each re-quarantine flooded the log with thousands of lines per
+		// hour, so only the first quarantine of an IP is logged.
+		if b.ConsecutiveFailures == proxyFailureLockThreshold {
+			fmt.Printf("[PIAB] IP [🔒] %s quarantined for %s after %d consecutive health-check failures\n", ip, proxyFailureLockDuration, b.ConsecutiveFailures)
+		}
 	}
 	proxyinabox.DB.Save(&b)
 	return locked
