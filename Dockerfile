@@ -1,5 +1,5 @@
 # Build proxy-in-a-box (pure Go with glebarez/sqlite, no CGO — Alpine is fine)
-FROM golang:1.26.6-alpine AS builder
+FROM golang:1.26.12-alpine AS builder
 RUN apk add --no-cache git
 WORKDIR /build
 COPY go.mod go.sum ./
@@ -12,7 +12,7 @@ RUN CGO_ENABLED=0 go build -ldflags="-s -w -X main.version=${VERSION}" -o proxy-
 FROM debian:trixie-slim
 
 ARG TARGETARCH
-ARG OBSCURA_VERSION=v0.2.1
+ARG OBSCURA_VERSION=v0.2.9
 RUN set -eux; \
     apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -23,8 +23,8 @@ RUN set -eux; \
     && BUILD_ARCH=${TARGETARCH:-$(uname -m)} \
     && ARCH=$(echo "${BUILD_ARCH}" | sed 's/amd64/x86_64/;s/arm64/aarch64/') \
     && case "${ARCH}" in \
-         x86_64) OBSCURA_SHA256=49856870420960ce489d2d1ff40fffac5b8c016604b9af0ded8ed6373abd9302 ;; \
-         aarch64) OBSCURA_SHA256=77704cf11a0a4f4849d93501e1f2a3ff09ca62e2700049ac9c6e83922b86828a ;; \
+         x86_64) OBSCURA_SHA256=4404ed0ca6f96152a1f57aae2dc3dd41e138da16ac5182d03cdec97a2de28d2f ;; \
+         aarch64) OBSCURA_SHA256=9095f97a6d6c6dfed88a95bc8ee2eb91d2a7d002dbe9f25d64d511a7cc7657ea ;; \
          *) echo "unsupported architecture: ${ARCH}" >&2; exit 1 ;; \
        esac \
     && mkdir -p /tmp/obscura \

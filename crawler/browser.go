@@ -123,7 +123,8 @@ func (s *BrowserSession) start() error {
 	}
 	s.cdpWS = ws
 
-	cdpClient := cdp.New().Start(ws)
+	// Empty messages from Obscura must end the message loop instead of panicking; see obscuraCDPWebSocket.
+	cdpClient := cdp.New().Start(newObscuraCDPWebSocket(ws))
 	s.browser = rod.New().Client(&obscuraCDPClient{CDPClient: cdpClient})
 	if err := s.browser.Connect(); err != nil {
 		s.stop()

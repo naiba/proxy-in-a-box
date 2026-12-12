@@ -194,7 +194,7 @@ func TestLatestObscuraIntegration(t *testing.T) {
 	t.Cleanup(func() { proxyinabox.Config.Obscura.Bin = previous })
 	t.Setenv("OBSCURA_ALLOW_PRIVATE_NETWORK", "1")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte("<html><body>obscura-v0.2.1-ok</body></html>"))
+		_, _ = w.Write([]byte("<html><body>obscura-release-ok</body></html>"))
 	}))
 	t.Cleanup(server.Close)
 
@@ -211,7 +211,7 @@ func TestLatestObscuraIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("evaluate: %v", err)
 	}
-	if result != "obscura-v0.2.1-ok" {
-		t.Fatalf("body text = %q, want obscura-v0.2.1-ok", result)
+	if result != "obscura-release-ok" {
+		t.Fatalf("body text = %q, want obscura-release-ok", result)
 	}
 }
