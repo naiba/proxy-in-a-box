@@ -22,7 +22,18 @@ jobs:
     steps:
       - name: Extract tag
         id: tag
-        run: echo "tag=${{ github.event.workflow_run.head_branch }}" >> "$GITHUB_OUTPUT"
+        # head_branch 是推送者可控的 ref 名：必须经环境变量传入，直接用表达式拼进
+        # 脚本等于让 ref 名里的内容在持有写权限 token 的 job 里当命令执行。
+        # 另外分支推送也会带 head_branch，名字以 v 开头的分支不是发版，要确认它确实是 tag。
+        env:
+          HEAD_REF: ${{ github.event.workflow_run.head_branch }}
+          REPOSITORY_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          if ! git ls-remote --exit-code --tags "$REPOSITORY_URL" "refs/tags/$HEAD_REF" >/dev/null; then
+            echo "::error::$HEAD_REF is not a tag, refusing to release"
+            exit 1
+          fi
+          echo "tag=$HEAD_REF" >> "$GITHUB_OUTPUT"
 
   build-image:
     name: Docker Image (${{ matrix.arch }})
@@ -38,13 +49,13 @@ jobs:
             runner: ubuntu-24.04-arm
             arch: arm64
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.check.outputs.tag }}
 
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - uses: docker/login-action@v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.repository_owner }}
@@ -52,7 +63,7 @@ jobs:
 
       - name: Docker metadata
         id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
@@ -63,7 +74,7 @@ jobs:
             suffix=-${{ matrix.arch }},onlatest=true
 
       - name: Build and push
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: ${{ matrix.platform }}
@@ -78,7 +89,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: [check, build-image]
     steps:
-      - uses: docker/login-action@v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.repository_owner }}
@@ -86,7 +97,7 @@ jobs:
 
       - name: Docker metadata
         id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
@@ -109,12 +120,12 @@ jobs:
     runs-on: ubuntu-latest
     needs: [check, merge-manifests]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.check.outputs.tag }}
 
       - name: Create release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           tag_name: ${{ needs.check.outputs.tag }}
           generate_release_notes: true
