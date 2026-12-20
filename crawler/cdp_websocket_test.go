@@ -11,8 +11,7 @@ import (
 	"github.com/go-rod/rod/lib/cdp"
 )
 
-// browserCloseWebSocket answers every request and, like Obscura v0.2.9 after
-// Browser.close, then delivers an empty message before the socket closes.
+// Simulate an empty frame between the Browser.close reply and socket shutdown.
 type browserCloseWebSocket struct {
 	frames    chan []byte
 	closeOnce sync.Once
@@ -48,7 +47,7 @@ func (w *browserCloseWebSocket) Read() ([]byte, error) {
 // input") in its own goroutine, which took the whole process down whenever a
 // browser session was stopped.
 func TestCDPClientSurvivesEmptyMessageAfterBrowserClose(t *testing.T) {
-	client := cdp.New().Start(newObscuraCDPWebSocket(newBrowserCloseWebSocket()))
+	client := cdp.New().Start(guardedCDPWebSocket{newBrowserCloseWebSocket()})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -70,10 +69,10 @@ func TestCDPClientSurvivesEmptyMessageAfterBrowserClose(t *testing.T) {
 	}
 }
 
-func TestObscuraCDPWebSocketPassesMessagesThrough(t *testing.T) {
+func TestGuardedCDPWebSocketPassesMessagesThrough(t *testing.T) {
 	inner := newBrowserCloseWebSocket()
 	inner.frames <- []byte(`{"method":"Page.loadEventFired","params":{}}`)
-	ws := newObscuraCDPWebSocket(inner)
+	ws := guardedCDPWebSocket{inner}
 	data, err := ws.Read()
 	if err != nil || string(data) != `{"method":"Page.loadEventFired","params":{}}` {
 		t.Fatalf("Read() = %q, %v; want the message unchanged", data, err)

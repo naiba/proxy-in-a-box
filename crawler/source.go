@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -40,6 +42,7 @@ type SourceStatus struct {
 	// AvailableCount 该源当前在代理池中验证通过的可用代理数（实时从缓存统计）
 	AvailableCount int                  `json:"available_count"`
 	Candidate      SourceCandidateStats `json:"candidate"`
+	EmptyFetches   int                  `json:"consecutive_empty_fetches"`
 }
 
 var (
@@ -148,12 +151,20 @@ func updateSourceStatus(index int, proxyCount int, fetchErr error) {
 	if index < 0 || index >= len(sourceStatuses) {
 		return
 	}
-	sourceStatuses[index].LastFetch = time.Now()
-	sourceStatuses[index].ProxyCount = proxyCount
-	if fetchErr != nil {
-		sourceStatuses[index].Error = fetchErr.Error()
+	status := &sourceStatuses[index]
+	status.LastFetch = time.Now()
+	status.ProxyCount = proxyCount
+	status.Error = ""
+	if fetchErr != nil || proxyCount > 0 {
+		status.EmptyFetches = 0
 	} else {
-		sourceStatuses[index].Error = ""
+		status.EmptyFetches++
+	}
+	switch {
+	case fetchErr != nil:
+		status.Error = fetchErr.Error()
+	case status.EmptyFetches >= 3:
+		status.Error = fmt.Sprintf("no valid proxies in %d consecutive fetches", status.EmptyFetches)
 	}
 }
 
@@ -227,6 +238,30 @@ func fetchJSONSource(src Source) ([]proxyinabox.Proxy, error) {
 	return parseJSONResponse(body, src)
 }
 
+// Use the same endpoint checks for text, JSON and Lua before counting or queuing candidates.
+func (s Source) appendProxy(proxies []proxyinabox.Proxy, ip, port, protocol string) []proxyinabox.Proxy {
+	addr, err := netip.ParseAddr(strings.TrimSpace(ip))
+	if err != nil || addr.Zone() != "" || !addr.Unmap().IsGlobalUnicast() {
+		return proxies
+	}
+	n, err := strconv.ParseUint(strings.TrimSpace(port), 10, 16)
+	if err != nil || n == 0 {
+		return proxies
+	}
+	if protocol == "" {
+		protocol = s.Protocol
+	}
+	protocol = strings.ToLower(strings.TrimSpace(protocol))
+	switch protocol {
+	case "", "http", "https", "socks4", "socks5", "socks5h":
+	default:
+		return proxies
+	}
+	return append(proxies, proxyinabox.Proxy{
+		IP: addr.Unmap().String(), Port: strconv.Itoa(int(n)), Source: s.Name, Protocol: protocol,
+	})
+}
+
 // parseTextResponse parses a plain text body where each line is ip:port
 // Handles "ip:port EXTRA" text formats by splitting on space first.
 // 同时支持 "protocol://ip:port" 格式（如 trio666 源），自动提取协议并剥离前缀
@@ -238,25 +273,23 @@ func parseTextResponse(body string, src Source) []proxyinabox.Proxy {
 			continue
 		}
 		// 兼容 "ip:port EXTRA" 格式，只取 ip:port 部分。
-		if idx := strings.IndexByte(line, ' '); idx != -1 {
+		if idx := strings.IndexAny(line, " \t"); idx != -1 {
 			line = line[:idx]
 		}
 		// 支持 "protocol://ip:port" 格式：提取协议并剥离 scheme 前缀
-		protocol := src.Protocol
+		var protocol string
 		if schemeEnd := strings.Index(line, "://"); schemeEnd != -1 {
-			protocol = strings.ToLower(line[:schemeEnd])
+			if schemeEnd == 0 {
+				continue
+			}
+			protocol = line[:schemeEnd]
 			line = line[schemeEnd+3:]
 		}
 		host, port, err := net.SplitHostPort(line)
 		if err != nil {
 			continue
 		}
-		proxies = append(proxies, proxyinabox.Proxy{
-			IP:       host,
-			Port:     port,
-			Source:   src.Name,
-			Protocol: protocol,
-		})
+		proxies = src.appendProxy(proxies, host, port, protocol)
 	}
 	return proxies
 }
@@ -283,21 +316,11 @@ func parseJSONResponse(body string, src Source) ([]proxyinabox.Proxy, error) {
 	for i := 0; i < count; i++ {
 		ip := toString(ipValues[i])
 		port := toString(portValues[i])
-		protocol := src.Protocol
+		var protocol string
 		if i < len(protocolValues) {
-			if p := toString(protocolValues[i]); p != "" {
-				protocol = p
-			}
+			protocol = toString(protocolValues[i])
 		}
-		if ip == "" || port == "" {
-			continue
-		}
-		proxies = append(proxies, proxyinabox.Proxy{
-			IP:       ip,
-			Port:     port,
-			Source:   src.Name,
-			Protocol: protocol,
-		})
+		proxies = src.appendProxy(proxies, ip, port, protocol)
 	}
 	return proxies, nil
 }
@@ -329,13 +352,9 @@ func extractRecursive(current []interface{}, parts []string) []interface{} {
 				next = append(next, v...)
 			}
 		} else {
-			// 访问 map 的 key
-			switch v := item.(type) {
-			case map[string]interface{}:
-				if val, ok := v[part]; ok {
-					next = append(next, val)
-				}
-			}
+			// Keep a placeholder for missing fields so IP, port and protocol stay on the same row.
+			row, _ := item.(map[string]interface{})
+			next = append(next, row[part])
 		}
 	}
 	return extractRecursive(next, rest)

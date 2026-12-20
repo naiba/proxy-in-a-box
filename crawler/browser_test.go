@@ -3,12 +3,16 @@ package crawler
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
-	"reflect"
 	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/go-rod/rod"
 	"github.com/go-rod/rod/lib/cdp"
@@ -42,15 +46,45 @@ func (c *fakeCDPClient) Event() <-chan *cdp.Event {
 	return c.events
 }
 
-func TestBuildObscuraServeArgsDefaults(t *testing.T) {
-	args := buildObscuraServeArgs(9222, "")
-	want := []string{"serve", "--host", "127.0.0.1", "--port", "9222", "--stealth"}
-
-	if !reflect.DeepEqual(args, want) {
-		t.Fatalf("args = %#v, want %#v", args, want)
+func TestMoliDebuggerDiscovery(t *testing.T) {
+	for _, tc := range []struct{ name, response string }{
+		{"truncated", `{"webSocketDebuggerUrl":`},
+		{"missing", `{}`},
+		{"other listener", `{"webSocketDebuggerUrl":"ws://127.0.0.1:1/session"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprint(w, tc.response)
+			}))
+			defer server.Close()
+			if got, err := moliDebuggerURL(t.Context(), server.Listener.Addr().String()); err == nil || got != "" {
+				t.Fatalf("invalid discovery accepted: %q, %v", got, err)
+			}
+		})
 	}
-	if slices.Contains(args, "--proxy") {
-		t.Fatalf("args unexpectedly include proxy flag: %#v", args)
+	t.Run("stalled response", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+		}))
+		defer server.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+		defer cancel()
+		if _, err := moliDebuggerURL(ctx, server.Listener.Addr().String()); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected deadline, got %v", err)
+		}
+	})
+}
+
+func TestMoliServeArgs(t *testing.T) {
+	want := []string{"serve", "--host", "127.0.0.1", "--port", "9333", "--timeout", "60", "--http-timeout", "60000", "--block-host-file-access", "--block-private-networks"}
+	if got := buildMoliServeArgs(9333, ""); !slices.Equal(got, want) {
+		t.Fatalf("direct args = %q, want %q", got, want)
+	}
+	proxy := "socks5://127.0.0.1:1080"
+	want = append(want, "--http-proxy", proxy)
+	if got := buildMoliServeArgs(9333, proxy); !slices.Equal(got, want) {
+		t.Fatalf("proxy args = %q, want %q", got, want)
 	}
 }
 
@@ -77,65 +111,15 @@ func TestNonBrowserScriptDoesNotReleaseAnotherBrowserSession(t *testing.T) {
 	}
 }
 
-func TestBuildObscuraServeArgsProxy(t *testing.T) {
-	proxyAddr := "http://127.0.0.1:8080"
-	args := buildObscuraServeArgs(9333, proxyAddr)
-	want := []string{"serve", "--host", "127.0.0.1", "--port", "9333", "--stealth", "--proxy", proxyAddr}
-
-	if !reflect.DeepEqual(args, want) {
-		t.Fatalf("args = %#v, want %#v", args, want)
+func TestMissingMoliDoesNotLeaveBrowserSession(t *testing.T) {
+	previous := proxyinabox.Config.Moli.Bin
+	proxyinabox.Config.Moli.Bin = t.TempDir() + "/moli"
+	t.Cleanup(func() { proxyinabox.Config.Moli.Bin = previous })
+	if _, err := BrowserFetch("about:blank"); err == nil || !strings.Contains(err.Error(), "moli.bin") {
+		t.Fatalf("missing browser: %v", err)
 	}
-	if slices.Contains(args, "--http_proxy") {
-		t.Fatalf("args use old proxy flag: %#v", args)
-	}
-}
-
-func TestBuildObscuraEnvAlignsServerAndClientTimeouts(t *testing.T) {
-	env := buildObscuraEnv([]string{"KEEP=value"})
-	for _, want := range []string{
-		"KEEP=value",
-		"OBSCURA_NAV_TIMEOUT_MS=60000",
-		"OBSCURA_SCRIPT_DEADLINE_MS=60000",
-		"OBSCURA_FETCH_TIMEOUT_MS=60000",
-		"OBSCURA_CDP_COMMAND_TIMEOUT_MS=65000",
-		"OBSCURA_MODULE_BUDGET_MS=10000",
-	} {
-		if !slices.Contains(env, want) {
-			t.Errorf("environment missing %q: %#v", want, env)
-		}
-	}
-}
-
-func TestObscuraCDPClientSuppressesUnsupportedStopLoading(t *testing.T) {
-	upstream := &fakeCDPClient{}
-	client := &obscuraCDPClient{CDPClient: upstream}
-
-	result, err := client.Call(context.Background(), "page-session", "Page.stopLoading", nil)
-	if err != nil {
-		t.Fatalf("Call() error = %v", err)
-	}
-	if string(result) != `{}` {
-		t.Fatalf("Call() result = %q, want {}", result)
-	}
-	if len(upstream.calls) != 0 {
-		t.Fatalf("upstream calls = %#v, want none", upstream.calls)
-	}
-}
-
-func TestObscuraCDPClientForwardsSupportedCalls(t *testing.T) {
-	upstream := &fakeCDPClient{result: []byte(`{"frameId":"page-1"}`)}
-	client := &obscuraCDPClient{CDPClient: upstream}
-	params := proto.PageNavigate{URL: "https://example.com"}
-
-	result, err := client.Call(context.Background(), "page-session", "Page.navigate", params)
-	if err != nil {
-		t.Fatalf("Call() error = %v", err)
-	}
-	if string(result) != string(upstream.result) {
-		t.Fatalf("Call() result = %q, want %q", result, upstream.result)
-	}
-	if len(upstream.calls) != 1 || upstream.calls[0].method != "Page.navigate" {
-		t.Fatalf("upstream calls = %#v, want Page.navigate", upstream.calls)
+	if _, err := BrowserEval("location.href"); err == nil || MoliProcessCount() != 0 {
+		t.Fatalf("failed startup left a session: err=%v, count=%d", err, MoliProcessCount())
 	}
 }
 
@@ -183,35 +167,99 @@ func TestClosePageKeepsPageWhenTargetCloseFails(t *testing.T) {
 	}
 }
 
-func TestLatestObscuraIntegration(t *testing.T) {
-	bin := os.Getenv("OBSCURA_INTEGRATION_BIN")
+func TestMoliIntegration(t *testing.T) {
+	bin := os.Getenv("MOLI_INTEGRATION_BIN")
 	if bin == "" {
-		t.Skip("set OBSCURA_INTEGRATION_BIN to run against a release binary")
+		t.Skip("set MOLI_INTEGRATION_BIN to run against a release binary")
+	}
+	previous, cache := proxyinabox.Config.Moli.Bin, proxyinabox.CI
+	proxyinabox.Config.Moli.Bin, proxyinabox.CI = bin, nil
+	t.Cleanup(func() {
+		ReleaseBrowser()
+		proxyinabox.Config.Moli.Bin, proxyinabox.CI = previous, cache
+	})
+	first := "data:text/html," + url.PathEscape(`<body><script>window.owner='first';document.body.innerHTML='<b>'+ (40+2) +'</b>'</script></body>`)
+	second := "data:text/html," + url.PathEscape(`<body>192.0.2.7</body>`)
+	html, err := BrowserFetch(first)
+	if err != nil || !strings.Contains(html, "<b>42</b>") || MoliProcessCount() != 1 {
+		t.Fatalf("rendered HTML = %q, count=%d, err=%v", html, MoliProcessCount(), err)
+	}
+	if got, err := BrowserEval("window.owner"); err != nil || got != "first" {
+		t.Fatalf("evaluate = %q, %v", got, err)
+	}
+	if _, err := BrowserEval(`(() => {throw Error('bad expression')})()`); err == nil {
+		t.Fatal("JS exception silently ignored")
+	}
+	if got, err := BrowserFetch(second); err != nil || got != "192.0.2.7" {
+		t.Fatalf("second navigation = %q, %v", got, err)
+	}
+	if got, err := BrowserEval("typeof window.owner"); err != nil || got != "undefined" {
+		t.Fatalf("previous target leaked: %q, %v", got, err)
+	}
+	ReleaseBrowser()
+	ReleaseBrowser()
+	if MoliProcessCount() != 0 {
+		t.Fatal("Moli still running")
+	}
+	script := fmt.Sprintf(`assert(browser_fetch(%q)); return {{ip=browser_eval('document.body.textContent'),port=8080,protocol='http'}}`, second)
+	proxies, err := runScript(Source{Name: "rendered-list", Type: "script", Script: script})
+	if err != nil || len(proxies) != 1 || proxies[0].IP != "192.0.2.7" || proxies[0].Port != "8080" || MoliProcessCount() != 0 {
+		t.Fatalf("script proxies=%v err=%v, count=%d", proxies, err, MoliProcessCount())
 	}
 
-	previous := proxyinabox.Config.Obscura.Bin
-	proxyinabox.Config.Obscura.Bin = bin
-	t.Cleanup(func() { proxyinabox.Config.Obscura.Bin = previous })
-	t.Setenv("OBSCURA_ALLOW_PRIVATE_NETWORK", "1")
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte("<html><body>obscura-release-ok</body></html>"))
+	// Serve both the page and its external script through a local HTTP proxy.
+	// The reserved target cannot resolve if Moli ignores --http-proxy.
+	var pageRequests, scriptRequests atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.String() {
+		case "http://list.example/rendered":
+			pageRequests.Add(1)
+			w.Header().Set("Content-Type", "text/html")
+			fmt.Fprint(w, `<body>pending<script src="/list.js"></script></body>`)
+		case "http://list.example/list.js":
+			scriptRequests.Add(1)
+			w.Header().Set("Content-Type", "text/javascript")
+			fmt.Fprint(w, `document.body.textContent = '192.0.2.9:3128'`)
+		default:
+			http.NotFound(w, r)
+		}
 	}))
-	t.Cleanup(server.Close)
+	defer proxy.Close()
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+	proxyinabox.CI = &testCache{randomProxy: proxy.URL}
+	got, err := BrowserFetch("http://list.example/rendered")
+	if err != nil || got != "192.0.2.9:3128" || pageRequests.Load() != 1 || scriptRequests.Load() != 1 {
+		t.Fatalf("proxied page=%q err=%v requests=%d/%d", got, err, pageRequests.Load(), scriptRequests.Load())
+	}
+	ReleaseBrowser()
+	proxyinabox.CI = nil
 
-	session := &BrowserSession{}
-	if err := session.start(); err != nil {
-		t.Fatalf("start latest Obscura: %v", err)
+	// Each concurrent Lua source must see only its own page, even when one fails.
+	results := make(chan error, 2)
+	for i := range 2 {
+		go func() {
+			ip := fmt.Sprintf("192.0.2.%d", i+1)
+			body := fmt.Sprintf(`assert(browser_fetch('data:text/html,%s')); sleep(50); assert(browser_eval('document.body.textContent') == '%s'); `, ip, ip)
+			if i == 0 {
+				body += `error('source failed after navigation')`
+			} else {
+				body += `return {{ip=browser_eval('document.body.textContent'),port=80}}`
+			}
+			proxies, err := runScript(Source{Name: ip, Type: "script", Script: body})
+			if i == 0 && (err == nil || !strings.Contains(err.Error(), "source failed after navigation")) || i == 1 && (err != nil || len(proxies) != 1 || proxies[0].IP != ip) {
+				results <- fmt.Errorf("source %s: proxies=%v, err=%v", ip, proxies, err)
+				return
+			}
+			results <- nil
+		}()
 	}
-	t.Cleanup(session.stop)
-
-	if err := session.navigate(server.URL); err != nil {
-		t.Fatalf("navigate: %v", err)
+	for range 2 {
+		if err := <-results; err != nil {
+			t.Error(err)
+		}
 	}
-	result, err := session.evaluate("document.body.textContent")
-	if err != nil {
-		t.Fatalf("evaluate: %v", err)
-	}
-	if result != "obscura-release-ok" {
-		t.Fatalf("body text = %q, want obscura-release-ok", result)
+	if MoliProcessCount() != 0 {
+		t.Fatal("browser leaked after concurrent Lua scripts")
 	}
 }

@@ -10,7 +10,7 @@ Automatic proxy pool for web scraping. Crawls proxies from YAML-defined sources,
 ## Features
 
 - **YAML-driven sources** — All proxy sources defined as YAML configs with Lua scripting for complex logic
-- **Headless browser scraping** — Integrated [Obscura](https://github.com/h4ckf0r0day/obscura) with anti-detection enabled by default for complex JS-rendered pages
+- **Headless browser scraping** — Render JavaScript pages on demand with [Moli](https://github.com/lexmount/moli). Ordinary lists use Go HTTP.
 - **Auto-validation** — Concurrent proxy verification with configurable worker pool
 - **Smart rotation** — Automatic proxy assignment based on domain and IP limits
 - **TLS fingerprint spoofing** — Uses uTLS to mimic Chrome browser fingerprints
@@ -85,7 +85,7 @@ GET /stat         — Pool statistics (plain text)
 GET /get          — Get one available proxy
 GET /api/stats    — Pool statistics (JSON: available/quarantined totals, request/maintenance stats, process runtime and crawler load)
 GET /api/proxies  — Full proxy list (JSON)
-GET /api/sources  — Source fetch statuses (JSON)
+GET /api/sources  — Source fetch statuses including consecutive_empty_fetches (JSON)
 ```
 
 `maintenance` reports healthy proxies due for checking, quarantined proxies ready for retry or still waiting (including IP locks), source errors and pending first fetches, and periodic/source-candidate check outcomes since process start. Check totals count checks, not individual HTTP retries, and reset on restart.
@@ -137,10 +137,9 @@ source_fetch:
   max_candidates_per_fetch: 200 # initial per-source validation admission limit
 
 # Headless browser for JS-rendered pages (optional)
-# Requires Obscura v0.2.1+ with the stealth build feature — included in the Docker image
-# Proxy-in-a-Box starts Obscura with --stealth by default.
-obscura:
-  bin: obscura                # binary path (leave empty to use PATH default)
+# Moli is included in the Docker image. For other installs, specify its path if needed.
+moli:
+  bin: moli                   # leave empty to search PATH
 ```
 
 Failed endpoints back off for 30 minutes, 2 hours, 6 hours, and then 24 hours. Repeated candidates returned by a source respect the same delay instead of consuming bandwidth on every source refresh.
@@ -149,7 +148,7 @@ Candidate endpoints are deduplicated before entering the in-memory queue. After 
 
 ## Proxy Sources
 
-Sources are YAML files in `data/sources/`. Three types supported:
+Sources are YAML files in `data/sources/`. Ordinary HTTP fetches only parse final 2xx responses. All three source types validate IP addresses, ports (1–65535) and protocols. The dashboard reports an error after three consecutive successful fetches without valid endpoints and clears it on recovery.
 
 ### `text` — Plain text IP:Port lists
 
@@ -203,7 +202,9 @@ script: |
 
 ### Browser-powered scraping (for JS-rendered pages)
 
-Uses `obscura` config. `browser_fetch(url)` navigates the headless browser and returns rendered HTML. `browser_eval(expression)` executes JavaScript on the loaded page. Proxy-in-a-Box starts the stealth-enabled Obscura build with `--stealth` and aligns Obscura's navigation, script, fetch, and CDP deadlines with the 60-second client timeout.
+Only the Lua browser helpers use Moli. `browser_fetch(url)` navigates a fresh page and returns the rendered `document.body.innerHTML`. `browser_eval(expression)` executes JavaScript on that page. Navigation and evaluation each have a 60-second deadline. The browser exits when the script finishes. `/api/stats` reports the number of running children in `processes.moli`. Text, JSON and Lua `fetch` do not require a browser.
+
+When upgrading, remove the previous browser path setting. Set `moli.bin` only if Moli is not on PATH. On Linux amd64/arm64, `sh scripts/install-moli.sh /usr/local` installs the release used by the Docker image. It requires glibc, libstdc++, fontconfig and zlib.
 
 ```yaml
 name: example-browser
@@ -253,7 +254,7 @@ script: |
                     │  YAML Sources   │ Validators            │
                     │  text/json/lua  │ (concurrent workers)  │
                     ├─────────────────────────────────────────┤
-                    │       Obscura (headless browser)         │
+                    │       Moli (headless browser)            │
                     └─────────────────────────────────────────┘
                                      │
                                      ▼
@@ -273,7 +274,7 @@ ab -v4 -n100 -c10 -X 127.0.0.1:8080 https://target.example/resource
 - **Language**: Go 1.25
 - **Database**: SQLite (via `glebarez/sqlite` + GORM)
 - **Scripting**: gopher-lua (Lua 5.1 VM)
-- **Browser**: [Obscura](https://github.com/h4ckf0r0day/obscura)
+- **Browser**: [Moli](https://github.com/lexmount/moli)
 - **TLS**: uTLS for fingerprint spoofing
 - **HTTP**: Standard library + custom MITM proxy
 

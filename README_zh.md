@@ -10,7 +10,7 @@
 ## 功能特性
 
 - **YAML 驱动的数据源** — 所有代理源通过 YAML 配置定义，支持 Lua 脚本处理复杂逻辑
-- **无头浏览器抓取** — 集成 [Obscura](https://github.com/h4ckf0r0day/obscura)，默认开启防检测能力，处理复杂的 JS 渲染页面
+- **无头浏览器抓取** — 按需启动 [Moli](https://github.com/lexmount/moli) 渲染 JavaScript 页面，普通列表仍由 Go HTTP 直接抓取
 - **自动验证** — 并发代理验证，可配置工作线程数
 - **智能轮换** — 基于域名和 IP 限制自动分配代理
 - **TLS 指纹伪装** — 使用 uTLS 模拟 Chrome 浏览器指纹
@@ -85,7 +85,7 @@ GET /stat         — 代理池统计（纯文本）
 GET /get          — 获取一个可用代理
 GET /api/stats    — 代理池统计（JSON：可用/隔离数量、请求/维护指标、进程资源与抓取器负载）
 GET /api/proxies  — 全量代理列表（JSON）
-GET /api/sources  — 各数据源抓取状态（JSON）
+GET /api/sources  — 各源抓取状态及连续空结果次数 consecutive_empty_fetches（JSON）
 ```
 
 `maintenance` 包含待复检健康代理、可重试/等待中的隔离代理、最近抓取失败/尚未抓取的数据源数，以及本进程启动以来的定期复检与数据源候选验证成功/失败次数。等待中的隔离代理包含仍处于 IP 锁定期的代理；验证计数按检查次数统计，不是 HTTP 重试次数，进程重启后归零。
@@ -137,10 +137,9 @@ source_fetch:
   max_candidates_per_fetch: 200 # 每个来源单轮初始候选准入上限
 
 # 无头浏览器配置（可选）
-# 需要带 stealth 构建特性的 Obscura v0.2.1+ — Docker 镜像已内置
-# Proxy-in-a-Box 默认使用 --stealth 启动 Obscura。
-obscura:
-  bin: obscura                # 二进制路径（留空则使用 PATH 默认命令）
+# Docker 镜像已内置 Moli；非 Docker 安装可指定路径
+moli:
+  bin: moli                   # 留空则从 PATH 查找
 ```
 
 失败端点会按 30 分钟、2 小时、6 小时、24 小时逐级退避；代理源重复返回同一不可用端点时也会遵守该退避，避免反复消耗服务器流量。
@@ -149,7 +148,7 @@ obscura:
 
 ## 代理来源
 
-代理源是 `data/sources/` 目录下的 YAML 文件，支持三种类型：
+代理源是 `data/sources/` 目录下的 YAML 文件，支持三种类型。普通 HTTP 抓取只处理最终状态码为 2xx 的响应。三种来源均校验 IP、端口（1–65535）及协议，连续三轮抓取成功却没有有效端点时，面板会报错，恢复后自动清除。
 
 ### `text` — 纯文本 IP:Port 列表
 
@@ -203,7 +202,9 @@ script: |
 
 ### 浏览器抓取（JS 渲染页面）
 
-使用 `obscura` 配置。`browser_fetch(url)` 导航无头浏览器并返回渲染后的 HTML。`browser_eval(expression)` 在已加载的页面上执行 JavaScript。Proxy-in-a-Box 默认使用带 stealth 构建特性的 Obscura 并传入 `--stealth`，同时将 Obscura 的导航、脚本、网络和 CDP 超时与客户端的 60 秒超时对齐。
+只有 Lua 的 `browser_fetch(url)` 和 `browser_eval(expression)` 使用 Moli。前者在新页面中导航并返回渲染后的 `document.body.innerHTML`，后者在该页面中执行 JavaScript。导航和求值分别限时 60 秒。脚本结束后回收浏览器，`/api/stats` 的 `processes.moli` 显示当前子进程数。文本、JSON 及 Lua `fetch` 不依赖浏览器。
+
+升级时请移除旧的浏览器路径配置；如需自定义路径，请将 `moli.bin` 指向 Moli。Linux amd64/arm64 可用 `sh scripts/install-moli.sh /usr/local` 安装与镜像相同的版本，需要 glibc、libstdc++、fontconfig 和 zlib。
 
 ```yaml
 name: example-browser
@@ -253,7 +254,7 @@ script: |
                     │  YAML 数据源    │ 验证器                │
                     │  text/json/lua  │ (并发工作线程)        │
                     ├─────────────────────────────────────────┤
-                    │       Obscura（无头浏览器）              │
+                    │       Moli（无头浏览器）                 │
                     └─────────────────────────────────────────┘
                                      │
                                      ▼
@@ -273,7 +274,7 @@ ab -v4 -n100 -c10 -X 127.0.0.1:8080 https://target.example/resource
 - **语言**：Go 1.25
 - **数据库**：SQLite（`glebarez/sqlite` + GORM）
 - **脚本引擎**：gopher-lua（Lua 5.1 VM）
-- **浏览器**：[Obscura](https://github.com/h4ckf0r0day/obscura)
+- **浏览器**：[Moli](https://github.com/lexmount/moli)
 - **TLS**：uTLS 指纹伪装
 - **HTTP**：标准库 + 自定义 MITM 代理
 

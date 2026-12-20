@@ -26,20 +26,10 @@ jobs:
       - name: Vet
         run: go vet ./...
 
-      # Run the crawler against the real Obscura release the Docker image ships,
-      # so an Obscura upgrade that breaks the CDP session fails here, not in
-      # production (v0.2.9 crashed the process when a session was stopped).
-      - name: Install the Obscura release pinned in the Dockerfile
+      - name: Install the Moli release used by the Docker image
         run: |
-          version=$(sed -n 's/^ARG OBSCURA_VERSION=//p' Dockerfile)
-          sha256=$(sed -n 's/^ *x86_64) OBSCURA_SHA256=\([0-9a-f]*\) ;;.*$/\1/p' Dockerfile)
-          test -n "$version" && test -n "$sha256"
-          mkdir -p "$RUNNER_TEMP/obscura"
-          curl -fsSL -o "$RUNNER_TEMP/obscura.tar.gz" \
-            "https://github.com/h4ckf0r0day/obscura/releases/download/${version}/obscura-x86_64-linux-stealth.tar.gz"
-          echo "${sha256}  $RUNNER_TEMP/obscura.tar.gz" | sha256sum -c -
-          tar -xzf "$RUNNER_TEMP/obscura.tar.gz" -C "$RUNNER_TEMP/obscura"
-          echo "OBSCURA_INTEGRATION_BIN=$RUNNER_TEMP/obscura/obscura" >> "$GITHUB_ENV"
+          sh scripts/install-moli.sh "$RUNNER_TEMP/moli"
+          echo "MOLI_INTEGRATION_BIN=$RUNNER_TEMP/moli/bin/moli" >> "$GITHUB_ENV"
 
       - name: Test
         run: go test -v -race ./...

@@ -2,8 +2,6 @@ package mitm
 
 import (
 	"io"
-	"os/exec"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -99,29 +97,5 @@ func (s *RequestStats) Snapshot() RequestStatsSnapshot {
 		FailedRequests:   failed,
 		SuccessRate:      rate,
 		BytesTransferred: bytes,
-	}
-}
-
-type ProcessCounts struct {
-	Obscura int `json:"obscura"`
-}
-
-// pgrep 未找到进程时返回退出码 1，此时返回 0（非错误）
-func countProcessByName(name string) int {
-	out, err := exec.Command("pgrep", "-c", "-f", name).Output()
-	if err != nil {
-		return 0
-	}
-	n, _ := strconv.Atoi(strings.TrimSpace(string(out)))
-	return n
-}
-
-var processCountsMu sync.Mutex
-
-func GetProcessCounts() ProcessCounts {
-	processCountsMu.Lock()
-	defer processCountsMu.Unlock()
-	return ProcessCounts{
-		Obscura: countProcessByName("obscura"),
 	}
 }

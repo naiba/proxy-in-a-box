@@ -29,10 +29,9 @@ type Conf struct {
 		Name              string
 		ProxyVerifyWorker int `mapstructure:"proxy_verify_worker"`
 	}
-	Obscura struct {
-		// obscura 二进制路径，留空则使用 PATH 中的默认命令
+	Moli struct {
 		Bin string `mapstructure:"bin"`
-	} `mapstructure:"obscura"`
+	} `mapstructure:"moli"`
 	// Upstream controls how requests are attempted through proxies selected from
 	// the pool. Zero values use the safe defaults defined by the MITM package.
 	Upstream struct {

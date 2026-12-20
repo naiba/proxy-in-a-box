@@ -13,7 +13,7 @@ import (
 	"github.com/naiba/proxyinabox"
 )
 
-// Obscura is intentionally limited to one script at a time. A browser process
+// Moli is intentionally limited to one script at a time. A browser process
 // is comparatively expensive, and the compatibility BrowserFetch API owns a
 // process-wide session. Serializing browser-backed scripts prevents one source
 // from navigating or closing another source's page while keeping ordinary Lua
@@ -45,6 +45,9 @@ func runScript(src Source) ([]proxyinabox.Proxy, error) {
 	defer cancel()
 	L.SetContext(ctx)
 
+	// Lua can recover by returning proxies from other pages. If it returns none,
+	// report the fetch failure instead of marking the source as healthy.
+	var fetchErr error
 	// inject fetch(url [, headers_table]) — calls GetDocFromURL internally
 	L.SetGlobal("fetch", L.NewFunction(func(L *lua.LState) int {
 		fetchURL := L.CheckString(1)
@@ -67,6 +70,7 @@ func runScript(src Source) ([]proxyinabox.Proxy, error) {
 
 		body, err := GetDocFromURL(fetchURL, headers...)
 		if err != nil {
+			fetchErr = err
 			fmt.Printf("[PIAB] %s [❎] script fetch error: %v\n", src.Name, err)
 			L.Push(lua.LNil)
 			return 1
@@ -106,7 +110,7 @@ func runScript(src Source) ([]proxyinabox.Proxy, error) {
 		L.Push(lua.LString(string(data)))
 		return 1
 	}))
-	// inject browser_fetch(url) — fetches a URL using Obscura headless browser
+	// inject browser_fetch(url) — fetches a URL using Moli
 	// Returns rendered HTML string or nil on error
 	// 使用无头浏览器获取 JS 渲染后的 HTML，比 fetch 慢但能处理 JS 渲染的页面
 	L.SetGlobal("browser_fetch", L.NewFunction(func(L *lua.LState) int {
@@ -114,6 +118,7 @@ func runScript(src Source) ([]proxyinabox.Proxy, error) {
 		fetchURL := L.CheckString(1)
 		html, err := BrowserFetch(fetchURL)
 		if err != nil {
+			fetchErr = err
 			fmt.Printf("[PIAB] %s [❎] browser_fetch error: %v\n", src.Name, err)
 			L.Push(lua.LNil)
 			return 1
@@ -129,6 +134,7 @@ func runScript(src Source) ([]proxyinabox.Proxy, error) {
 		expression := L.CheckString(1)
 		result, err := BrowserEval(expression)
 		if err != nil {
+			fetchErr = err
 			fmt.Printf("[PIAB] %s [❎] browser_eval error: %v\n", src.Name, err)
 			L.Push(lua.LNil)
 			return 1
@@ -154,22 +160,12 @@ func runScript(src Source) ([]proxyinabox.Proxy, error) {
 		if !ok {
 			return
 		}
-		ip := sub.RawGetString("ip").String()
-		// port 可能是 LNumber 或 LString，统一转为字符串
-		port := fmt.Sprintf("%v", sub.RawGetString("port"))
-		protocol := sub.RawGetString("protocol").String()
-
-		if ip == "" || port == "" {
-			return
-		}
-		proxies = append(proxies, proxyinabox.Proxy{
-			IP:       ip,
-			Port:     port,
-			Source:   src.Name,
-			Protocol: protocol,
-		})
+		protocol := lua.LVAsString(sub.RawGetString("protocol"))
+		proxies = src.appendProxy(proxies, sub.RawGetString("ip").String(), sub.RawGetString("port").String(), protocol)
 	})
-
+	if len(proxies) == 0 && fetchErr != nil {
+		return nil, fetchErr
+	}
 	return proxies, nil
 }
 

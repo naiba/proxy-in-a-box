@@ -49,7 +49,7 @@ a{color:var(--blue);text-decoration:none}
 .proto-socks5{background:#a78bfa20;color:var(--purple);border:1px solid #a78bfa40}
 .process-badges{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
 .proc-badge{font-family:var(--mono);font-size:11px;padding:2px 8px;border-radius:3px;font-weight:500}
-.proc-obscura{background:#a78bfa20;color:var(--purple);border:1px solid #a78bfa40}
+.proc-moli{background:#a78bfa20;color:var(--purple);border:1px solid #a78bfa40}
 
 /* Section */
 .section{margin:24px 0 12px}
@@ -106,7 +106,7 @@ tr:hover td{background:#ffffff06}
     <div class="stat-card"><div class="label">Total Proxies</div><div class="value" id="statTotal">—</div></div>
     <div class="stat-card"><div class="label">Protocols</div><div class="value" id="statProtoCount">—</div><div class="stat-card-scrollable"><div class="protocol-badges" id="protoBadges"></div></div></div>
     <div class="stat-card" title="Configured sources that currently contribute at least one available proxy"><div class="label">Active Sources</div><div class="value" id="statSources">—</div><div class="stat-card-scrollable"><div class="sub" id="statSourcesSub"></div></div></div>
-    <div class="stat-card" title="On-demand Obscura browser helpers, not Go validation workers"><div class="label">Browser Helpers</div><div class="value" id="statProcesses">—</div><div class="stat-card-scrollable"><div class="process-badges" id="processBadges"></div></div></div>
+    <div class="stat-card" title="On-demand Moli browser helpers, not Go validation workers"><div class="label">Browser Helpers</div><div class="value" id="statProcesses">—</div><div class="stat-card-scrollable"><div class="process-badges" id="processBadges"></div></div></div>
     <div class="stat-card"><div class="label">Blocked IPs</div><div class="value" id="statBlocked">—</div><div class="stat-card-scrollable"><div class="sub" id="statBlockedSub">locked for 6 hours</div></div></div>
     <div class="stat-card"><div class="label">Requests</div><div class="value" id="statRequests">—</div><div class="stat-card-scrollable"><div class="sub" id="statRequestsSub"></div></div></div>
     <div class="stat-card"><div class="label">Traffic</div><div class="value" id="statTraffic">—</div><div class="stat-card-scrollable"><div class="sub" id="statTrafficSub"></div></div></div>
@@ -202,10 +202,10 @@ tr:hover td{background:#ffffff06}
     document.getElementById('statSourcesSub').textContent=sk.join(', ');
 
     var proc=stats.processes||{};
-    var totalProc=(proc.obscura||0);
+    var totalProc=(proc.moli||0);
     document.getElementById('statProcesses').textContent=totalProc;
     document.getElementById('processBadges').innerHTML=
-      '<span class="proc-badge proc-obscura">obscura: '+(proc.obscura||0)+'</span>';
+      '<span class="proc-badge proc-moli">Moli: '+totalProc+'</span>';
 
     document.getElementById('statBlocked').textContent=stats.blocked_ips||0;
 

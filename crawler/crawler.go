@@ -153,6 +153,14 @@ func configuredSourceResponseLimit() int64 {
 	return defaultSourceResponseLimit
 }
 
+type httpStatusError int
+
+func (e httpStatusError) Error() string { return fmt.Sprintf("unexpected HTTP status %d", e) }
+
+func (e httpStatusError) retryable() bool {
+	return e == http.StatusRequestTimeout || e >= 500
+}
+
 // GetDocFromURL fetches source documents directly with a bounded body. An
 // optional single proxy fallback is available for sources that cannot be
 // reached directly; a bad free proxy is never allowed to delay every source
@@ -163,6 +171,9 @@ func GetDocFromURL(url string, customHeaders ...http.Header) (string, error) {
 	body, err := getURLThroughProxyWithRetryLimit(url, timeout, "", configuredSourceFetchRetries(), limit, customHeaders...)
 	if err == nil {
 		return string(body), nil
+	}
+	if status, ok := err.(httpStatusError); ok && !status.retryable() {
+		return "", err
 	}
 	if !proxyinabox.Config.SourceFetch.ProxyFallback || proxyinabox.CI == nil {
 		return "", err
@@ -421,6 +432,15 @@ func getURLThroughProxyWithRetryLimit(
 		resp, err := httpClient.Do(request)
 		if err != nil {
 			lastErr = err
+			continue
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			_ = resp.Body.Close()
+			status := httpStatusError(resp.StatusCode)
+			if !status.retryable() {
+				return nil, status
+			}
+			lastErr = status
 			continue
 		}
 		reader := io.Reader(resp.Body)

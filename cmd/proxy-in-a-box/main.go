@@ -166,7 +166,7 @@ var rootCmd = &cobra.Command{
 		proxyService := &service.ProxyService{DB: proxyinabox.DB}
 		backlog := &backlogHistory{}
 
-		// 信号处理：统一的清理路径，确保 Obscura 子进程被完整回收
+		// 信号处理：统一的清理路径，确保 Moli 子进程被完整回收
 		// os.Exit 不会触发 defer，所以必须在信号处理中显式调用清理函数
 		sigCh := make(chan os.Signal, 1)
 		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
@@ -174,7 +174,7 @@ var rootCmd = &cobra.Command{
 			sig := <-sigCh
 			fmt.Printf("[PIAB] received signal %v, shutting down...\n", sig)
 			c.Stop()
-			crawler.StopObscura()
+			crawler.ReleaseBrowser()
 			os.Exit(0)
 		}()
 
@@ -232,7 +232,7 @@ var rootCmd = &cobra.Command{
 				"by_protocol": byProtocol,
 				"by_source":   bySource,
 				"blocked_ips": blockedIPCount,
-				"processes":   mitm.GetProcessCounts(),
+				"processes":   map[string]int64{"moli": crawler.MoliProcessCount()},
 				"runtime":     runtimeSampler.snapshot(),
 				"crawler":     crawler.GetRuntimeStats(),
 				"request_stats": map[string]interface{}{

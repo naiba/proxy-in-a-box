@@ -12,6 +12,8 @@ func TestUpstreamConfigParsesDurations(t *testing.T) {
 	v := viper.New()
 	v.SetConfigType("yaml")
 	if err := v.ReadConfig(strings.NewReader(`
+moli:
+  bin: /opt/moli/bin/moli
 upstream:
   max_attempts: 4
   connect_timeout: 3s
@@ -40,6 +42,9 @@ source_fetch:
 	var config Conf
 	if err := v.Unmarshal(&config); err != nil {
 		t.Fatalf("unmarshal config: %v", err)
+	}
+	if config.Moli.Bin != "/opt/moli/bin/moli" {
+		t.Errorf("moli.bin = %q", config.Moli.Bin)
 	}
 	if config.Upstream.MaxAttempts != 4 {
 		t.Errorf("max attempts = %d, want 4", config.Upstream.MaxAttempts)

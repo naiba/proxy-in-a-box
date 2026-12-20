@@ -2,6 +2,7 @@ package proxyinabox
 
 import (
 	"fmt"
+	"net"
 	"time"
 
 	"gorm.io/gorm"
@@ -45,5 +46,5 @@ func (p *Proxy) URI() string {
 	if protocol == "" {
 		protocol = "http"
 	}
-	return protocol + "://" + p.IP + ":" + p.Port
+	return protocol + "://" + net.JoinHostPort(p.IP, p.Port)
 }
