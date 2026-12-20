@@ -28,6 +28,15 @@ func configuredDeepCheckInterval() time.Duration {
 	return defaultDeepCheckInterval
 }
 
+// Candidate trace attempts have their own budget; routine checks and the
+// mandatory deep TLS probe keep their existing, longer deadlines.
+func configuredCandidateTimeout() time.Duration {
+	if timeout := proxyinabox.Config.Verification.CandidateTimeout; timeout > 0 {
+		return timeout
+	}
+	return 3 * time.Second
+}
+
 func configuredHealthCheckRetries() int {
 	retries := proxyinabox.Config.Verification.Retries
 	if retries <= 0 {

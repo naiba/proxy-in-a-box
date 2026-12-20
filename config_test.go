@@ -23,6 +23,7 @@ upstream:
   target_failure_ttl: 2m
 verification:
   interval: 3h
+  candidate_timeout: 2500ms
   deep_check_interval: 36h
   retries: 4
   response_body_limit: 8192
@@ -63,6 +64,9 @@ source_fetch:
 		if duration.got != duration.want {
 			t.Errorf("%s duration = %s, want %s", name, duration.got, duration.want)
 		}
+	}
+	if config.Verification.CandidateTimeout != 2500*time.Millisecond {
+		t.Errorf("candidate timeout = %s, want 2.5s", config.Verification.CandidateTimeout)
 	}
 	if config.Verification.Interval != 3*time.Hour {
 		t.Errorf("verification interval = %s, want 3h", config.Verification.Interval)

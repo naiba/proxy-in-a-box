@@ -36,11 +36,13 @@ func BenchmarkAttemptRateLimiterReserve(b *testing.B) {
 	}
 }
 
-func BenchmarkSourceCandidateLimit(b *testing.B) {
-	counter := sourceCandidateCounter{checks: 10_000, success: 20}
+func BenchmarkSourceCandidateSnapshot(b *testing.B) {
+	updateSourceCandidateCounter("benchmark", func(c *sourceCandidateCounter) {
+		c.checks, c.success = 10_000, 20
+	})
 	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
-		_ = sourceCandidateLimit(counter)
+	for b.Loop() {
+		_ = sourceCandidateSnapshot("benchmark")
 	}
 }
 

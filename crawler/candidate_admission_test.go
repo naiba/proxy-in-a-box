@@ -1,91 +1,223 @@
 package crawler
 
 import (
+	"context"
 	"fmt"
-	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/naiba/proxyinabox"
 )
 
-func TestSourceCandidateLimitAdaptsToYield(t *testing.T) {
-	previous := proxyinabox.Config.SourceFetch.MaxCandidatesPerFetch
-	proxyinabox.Config.SourceFetch.MaxCandidatesPerFetch = 200
-	t.Cleanup(func() { proxyinabox.Config.SourceFetch.MaxCandidatesPerFetch = previous })
-
-	tests := []struct {
-		name    string
-		counter sourceCandidateCounter
-		want    int
-	}{
-		{"learning", sourceCandidateCounter{recentCount: 99}, 200},
-		{"below quarter percent", sourceCandidateCounter{recentCount: 256, recentSuccess: 0}, 25},
-		{"below half percent", sourceCandidateCounter{recentCount: 256, recentSuccess: 1}, 50},
-		{"below one percent", sourceCandidateCounter{recentCount: 256, recentSuccess: 2}, 100},
-		{"healthy yield", sourceCandidateCounter{recentCount: 256, recentSuccess: 3}, 200},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := sourceCandidateLimit(tt.counter); got != tt.want {
-				t.Fatalf("limit = %d, want %d", got, tt.want)
-			}
-		})
-	}
-}
-
-func TestEnqueueSourceCandidatesCapsAndDeduplicates(t *testing.T) {
-	previousCache := proxyinabox.CI
-	previousJobs := ValidateJobs
-	previousLimit := proxyinabox.Config.SourceFetch.MaxCandidatesPerFetch
+func setupCandidateQueue(t *testing.T, limit int, names ...string) {
+	t.Helper()
+	cache, oldLimit := proxyinabox.CI, proxyinabox.Config.SourceFetch.MaxCandidatesPerFetch
+	statuses, counters, failures := sourceStatuses, sourceCandidateCounters.bySource, candidateFailures
 	proxyinabox.CI = &testCache{}
-	ValidateJobs = make(chan proxyinabox.Proxy, 100)
-	proxyinabox.Config.SourceFetch.MaxCandidatesPerFetch = 10
-	queuedCandidates = sync.Map{}
+	proxyinabox.Config.SourceFetch.MaxCandidatesPerFetch = limit
+	sourceStatuses = make([]SourceStatus, len(names))
+	for i, name := range names {
+		sourceStatuses[i].Name = name
+	}
+	sourceCandidateCounters.bySource = make(map[string]*sourceCandidateCounter)
+	candidateFailures = newCandidateFailureCache()
+	queuedCandidates.Clear()
 	queuedCandidateCount.Store(0)
 	t.Cleanup(func() {
-		proxyinabox.CI = previousCache
-		ValidateJobs = previousJobs
-		proxyinabox.Config.SourceFetch.MaxCandidatesPerFetch = previousLimit
-		queuedCandidates = sync.Map{}
+		proxyinabox.CI, proxyinabox.Config.SourceFetch.MaxCandidatesPerFetch = cache, oldLimit
+		sourceStatuses, sourceCandidateCounters.bySource, candidateFailures = statuses, counters, failures
+		queuedCandidates.Clear()
 		queuedCandidateCount.Store(0)
 	})
+}
 
-	proxies := make([]proxyinabox.Proxy, 50)
-	for i := range proxies {
-		proxies[i] = proxyinabox.Proxy{IP: fmt.Sprintf("10.0.0.%d", i+1), Port: "8080", Protocol: "http", Source: "admission-test"}
+func candidateList(source string, first, count int) candidateBatch {
+	b := candidateBatch{source: source}
+	for i := range count {
+		b.proxies = append(b.proxies, proxyinabox.Proxy{IP: "192.0.2.1", Port: fmt.Sprint(first + i), Protocol: "http"})
 	}
-	enqueueSourceCandidates("admission-test", proxies)
-	if got := len(ValidateJobs); got != 10 {
-		t.Fatalf("queued candidates = %d, want 10", got)
+	return b
+}
+
+func TestCandidateLimitsIndependentOfYield(t *testing.T) {
+	setupCandidateQueue(t, 10, "active", "quiet")
+	for range 256 {
+		for _, source := range []string{"active", "quiet"} {
+			recordSourceCandidateAttempt(source)
+			recordSourceCandidateResult(source, source == "active")
+		}
 	}
-	firstBatch := make([]proxyinabox.Proxy, 0, 10)
-	for len(ValidateJobs) > 0 {
-		firstBatch = append(firstBatch, <-ValidateJobs)
+	var q candidateQueue
+	q = q.refresh(candidateList("active", 1000, 50))
+	q = q.refresh(candidateList("quiet", 2000, 50))
+	for _, source := range []string{"active", "quiet"} {
+		stats := sourceCandidateSnapshot(source)
+		if stats.CurrentLimit != 10 || stats.Admitted != 10 || stats.Pending != 10 || stats.Capped != 40 {
+			t.Fatalf("%s admission: %+v", source, stats)
+		}
 	}
-	enqueueSourceCandidates("admission-test", firstBatch)
-	if got := len(ValidateJobs); got != 0 {
-		t.Fatalf("duplicate candidates queued = %d, want 0", got)
+	if stats := GetRuntimeStats(); stats.CandidateQueue != 20 || stats.CandidateQueueCap != 20 || stats.QueuedDedupEntries != 20 {
+		t.Fatalf("unexpected queue metrics: %+v", stats)
+	}
+	for i := range 20 {
+		if got, want := q[0].proxies[0].Source, []string{"active", "quiet"}[i%2]; got != want {
+			t.Fatalf("turn %d: got %q want %q", i, got, want)
+		}
+		releaseQueuedCandidate(q[0].proxies[0].URI())
+		q = q.sent()
+	}
+	if len(q) != 0 || GetRuntimeStats().CandidateQueue != 0 || queuedCandidateCount.Load() != 0 {
+		t.Fatal("queue did not drain")
+	}
+	for range 3 {
+		recordSourceCandidateAttempt("quiet")
+		recordSourceCandidateResult("quiet", true)
+	}
+	if stats := sourceCandidateSnapshot("quiet"); stats.RecentChecks != 256 || stats.RecentSuccess != 3 || stats.Checks != 259 || stats.CurrentLimit != 10 {
+		t.Fatalf("rolling stats: %+v", stats)
 	}
 }
 
-func TestSourceCandidateLimitRecoversWithRollingResults(t *testing.T) {
-	previous := proxyinabox.Config.SourceFetch.MaxCandidatesPerFetch
-	proxyinabox.Config.SourceFetch.MaxCandidatesPerFetch = 200
-	t.Cleanup(func() { proxyinabox.Config.SourceFetch.MaxCandidatesPerFetch = previous })
-	const source = "rolling-recovery-test"
-	for i := 0; i < 256; i++ {
-		recordSourceCandidateAttempt(source)
-		recordSourceCandidateResult(source, false)
+func TestCandidateRefreshReleasesOnlyUnsentReservations(t *testing.T) {
+	setupCandidateQueue(t, 3, "first", "second")
+	var q candidateQueue
+	q = q.refresh(candidateList("first", 8080, 2))
+	q = q.refresh(candidateList("second", 8080, 3))
+	if len(q) != 2 || sourceCandidateSnapshot("second").Duplicate != 2 || len(q[1].proxies) != 1 {
+		t.Fatalf("cross-source duplicates admitted: %+v", q)
 	}
-	if got := sourceCandidateSnapshot(source).CurrentLimit; got != 25 {
-		t.Fatalf("failed-source limit = %d, want 25", got)
+	inFlight, unsent := q[0].proxies[0], q[0].proxies[1]
+	q = q.sent()
+	q = q.refresh(candidateBatch{source: "first", proxies: []proxyinabox.Proxy{inFlight, unsent, unsent}})
+	if len(q) != 2 || q[0].source != "second" || len(q[1].proxies) != 1 || q[1].proxies[0].URI() != unsent.URI() {
+		t.Fatalf("refresh reordered or duplicated work: %+v", q)
 	}
-	for i := 0; i < 3; i++ {
-		recordSourceCandidateAttempt(source)
-		recordSourceCandidateResult(source, true)
+	if stats := sourceCandidateSnapshot("first"); stats.Duplicate != 2 || stats.Superseded != 1 || stats.Pending != 1 {
+		t.Fatalf("replacement accounting: %+v", stats)
 	}
-	stats := sourceCandidateSnapshot(source)
-	if stats.RecentChecks != 256 || stats.RecentSuccess != 3 || stats.CurrentLimit != 200 {
-		t.Fatalf("recovered source stats = %+v", stats)
+	q = q.refresh(candidateBatch{source: "first"})
+	if _, ok := queuedCandidates.Load(unsent.URI()); ok || len(q) != 1 || queuedCandidateCount.Load() != 2 {
+		t.Fatal("empty refresh retained old pending endpoints")
 	}
+	if _, ok := queuedCandidates.Load(inFlight.URI()); !ok {
+		t.Fatal("refresh released a worker's reservation")
+	}
+	releaseQueuedCandidate(inFlight.URI())
+	q = q.refresh(candidateBatch{source: "second"})
+	if len(q) != 0 || queuedCandidateCount.Load() != 0 {
+		t.Fatal("stale reservations")
+	}
+}
+
+func TestCandidateAdmissionPreservesFiltering(t *testing.T) {
+	setupCandidateQueue(t, 0, "feed")
+	if configuredMaxCandidatesPerFetch() != 200 {
+		t.Fatal("wrong default limit")
+	}
+	proxyinabox.Config.SourceFetch.MaxCandidatesPerFetch = 10001
+	if configuredMaxCandidatesPerFetch() != 10000 {
+		t.Fatal("missing upper limit")
+	}
+	batch := candidateList("feed", 3128, 1)
+	uri := batch.proxies[0].URI()
+	candidateFailures.recordFailure(uri, 1, time.Now())
+	var q candidateQueue
+	q = q.refresh(batch)
+	proxyinabox.CI = &testCache{hasProxy: true}
+	q = q.refresh(batch)
+	if !candidateFailures.isDue(uri, time.Now()) {
+		t.Fatal("cached proxy did not clear backoff")
+	}
+	proxyinabox.CI = &testCache{locked: true}
+	q = q.refresh(batch)
+	if len(q) != 0 || queuedCandidateCount.Load() != 0 || sourceCandidateSnapshot("feed").Filtered != 3 {
+		t.Fatal("blocked, cached or backed-off candidate admitted")
+	}
+}
+
+func TestCandidateSaturationPreservesRoutineCapacity(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		previousShared, previousCandidates := validationSlots, candidateSlots
+		previousReserved := proxyinabox.Config.Verification.RoutineReservedWorkers
+		defer func() {
+			validationSlots, candidateSlots = previousShared, previousCandidates
+			proxyinabox.Config.Verification.RoutineReservedWorkers = previousReserved
+		}()
+		proxyinabox.Config.Verification.RoutineReservedWorkers = 0
+		const workers = 32
+		reserved := configuredRoutineReservedWorkers(workers)
+		if reserved != 6 || configuredRoutineReservedWorkers(1) != 0 {
+			t.Fatalf("unexpected reservation: %d", reserved)
+		}
+		validationSlots = make(chan struct{}, workers)
+		candidateSlots = make(chan struct{}, workers-reserved)
+		release := make(chan struct{})
+		for range workers {
+			go func() {
+				candidates := acquireCandidateSlot()
+				shared := acquireValidationSlot()
+				<-release
+				releaseValidationSlot(shared)
+				releaseCandidateSlot(candidates)
+			}()
+		}
+		synctest.Wait()
+		if len(validationSlots) != 26 || len(candidateSlots) != 26 {
+			t.Fatalf("candidate slots %d, shared %d", len(candidateSlots), len(validationSlots))
+		}
+		for range reserved {
+			acquireValidationSlot()
+		}
+		if len(validationSlots) != workers {
+			t.Fatalf("routine unable to use reserved slots: %d", len(validationSlots))
+		}
+		for range reserved {
+			releaseValidationSlot(validationSlots)
+		}
+		close(release)
+		synctest.Wait()
+		if len(validationSlots) != 0 || len(candidateSlots) != 0 {
+			t.Fatal("validation slots leaked")
+		}
+	})
+}
+
+func TestFetchCadenceWithBlockedValidators(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		setupCandidateQueue(t, 2, "periodic", "other")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		jobs := make(chan proxyinabox.Proxy)
+		updates := make(chan candidateBatch)
+		go dispatchCandidates(ctx, updates, jobs)
+		start := time.Now()
+		go fetchSource(ctx, Source{Name: "periodic", Type: "script", Interval: "5m", Script: `sleep(1500); return {{ip='192.0.2.3', port=8080}, {ip='192.0.2.4', port=8080}}`}, 0, updates)
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		updates <- candidateList("other", 1080, 1)
+		synctest.Wait()
+		if stats := GetRuntimeStats(); stats.CandidateQueue != 3 || stats.QueuedDedupEntries != 3 {
+			t.Fatalf("initial snapshot: %+v", stats)
+		}
+		// Leave jobs unread across three refreshes. The original source keeps its turn.
+		time.Sleep(15 * time.Minute)
+		synctest.Wait()
+		status := GetSourceStatuses()[0]
+		if !status.LastFetch.Equal(start.Add(15*time.Minute+1500*time.Millisecond)) || status.Candidate.Superseded != 6 || status.Candidate.Pending != 2 || queuedCandidateCount.Load() != 3 {
+			t.Fatalf("fetch blocked or backlog grew: %+v, reserved=%d", status, queuedCandidateCount.Load())
+		}
+		for _, want := range []string{"periodic", "other"} {
+			p := <-jobs
+			if p.Source != want {
+				t.Fatalf("next source=%s, want %s", p.Source, want)
+			}
+			releaseQueuedCandidate(p.URI())
+		}
+		cancel()
+		synctest.Wait()
+		if queuedCandidateCount.Load() != 0 || GetRuntimeStats().CandidateQueue != 0 {
+			t.Fatal("dispatcher left unsent reservations on cancellation")
+		}
+	})
 }

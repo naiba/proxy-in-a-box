@@ -18,6 +18,7 @@ type RuntimeStats struct {
 	RoutineWorkers          int              `json:"routine_workers"`
 	MaxConcurrent           int              `json:"max_concurrent"`
 	CandidateMaxConcurrent  int              `json:"candidate_max_concurrent"`
+	CandidateTimeoutMillis  int64            `json:"candidate_timeout_ms"`
 	RoutineReserved         int              `json:"routine_reserved"`
 	MaxAttemptsPerSecond    int              `json:"max_attempts_per_second"`
 	AttemptBurst            int              `json:"attempt_burst"`
@@ -167,6 +168,7 @@ func GetRuntimeStats() RuntimeStats {
 	reserved := configuredRoutineReservedWorkers(workers)
 	stats := RuntimeStats{
 		UptimeSeconds:           int64(time.Since(runtimeMetrics.startedAt) / time.Second),
+		CandidateTimeoutMillis:  configuredCandidateTimeout().Milliseconds(),
 		CandidateActive:         runtimeMetrics.candidateActive.Load(),
 		RoutineActive:           runtimeMetrics.routineActive.Load(),
 		CandidateWaiting:        runtimeMetrics.candidateWaiting.Load(),
@@ -199,15 +201,15 @@ func GetRuntimeStats() RuntimeStats {
 			Persistence: runtimeMetrics.failPersistence.Load(),
 		},
 	}
-	if ValidateJobs != nil {
-		stats.CandidateQueue = len(ValidateJobs)
-		stats.CandidateQueueCap = cap(ValidateJobs)
+	for _, source := range GetSourceStatuses() {
+		stats.CandidateQueue += source.Candidate.Pending
+		stats.CandidateQueueCap += source.Candidate.CurrentLimit
 	}
 	if verifyJob != nil {
 		stats.RoutineQueue = len(verifyJob)
 		stats.RoutineQueueCap = cap(verifyJob)
 	}
-	stats.CandidateWorkers = stats.CandidateQueueCap / 2
+	stats.CandidateWorkers = cap(validationSlots)
 	stats.RoutineWorkers = stats.RoutineQueueCap
 	if validationSlots != nil {
 		stats.MaxConcurrent = cap(validationSlots)

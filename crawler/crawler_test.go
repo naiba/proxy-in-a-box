@@ -232,6 +232,80 @@ func TestValidationSlotsBoundCombinedConcurrency(t *testing.T) {
 	}
 }
 
+func TestCandidateTimeoutBoundsWorkerAndTestSource(t *testing.T) {
+	setupCandidateQueue(t, 1, "stalled")
+	previous := proxyinabox.Config.Verification
+	t.Cleanup(func() { proxyinabox.Config.Verification = previous })
+	for _, timeout := range []time.Duration{0, -time.Second} {
+		proxyinabox.Config.Verification.CandidateTimeout = timeout
+		if got := configuredCandidateTimeout(); got != 3*time.Second {
+			t.Fatalf("timeout for %v = %v, want 3s", timeout, got)
+		}
+	}
+	proxyinabox.Config.Verification.CandidateTimeout = 150 * time.Millisecond
+	proxyinabox.Config.Verification.Retries = 1
+	if got := GetRuntimeStats().CandidateTimeoutMillis; got != 150 {
+		t.Fatalf("reported timeout = %d ms", got)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	closed := make(chan error, 2)
+	go func() {
+		for range 2 {
+			conn, err := listener.Accept()
+			if err != nil {
+				closed <- err
+				return
+			}
+			conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+			if _, err = io.ReadFull(conn, make([]byte, 3)); err == nil {
+				_, err = conn.Read(make([]byte, 1))
+			}
+			conn.Close()
+			closed <- err
+		}
+	}()
+	host, port, err := net.SplitHostPort(listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := proxyinabox.Proxy{IP: host, Port: port, Protocol: "socks5", Source: "stalled"}
+	for _, mode := range []string{"validator", "test-source"} {
+		start := time.Now()
+		if mode == "validator" {
+			jobs := make(chan proxyinabox.Proxy, 1)
+			q := candidateQueue(nil).refresh(candidateBatch{source: p.Source, proxies: []proxyinabox.Proxy{p}})
+			if len(q) != 1 || len(q[0].proxies) != 1 {
+				t.Fatalf("expected one stalled candidate: %+v", q)
+			}
+			jobs <- q[0].proxies[0]
+			q.sent()
+			close(jobs)
+			validator(1, jobs)
+			stats := sourceCandidateSnapshot(p.Source)
+			if stats.Checks != 1 || stats.Failure != 1 || stats.Success != 0 || stats.Pending != 0 || queuedCandidateCount.Load() != 0 || candidateFailures.isDue(p.URI(), time.Now()) {
+				t.Fatalf("worker failure not recorded or reservation leaked: %+v", stats)
+			}
+		} else if _, _, err := ValidateProxy(p); err == nil {
+			t.Fatal("stalled proxy accepted by test-source")
+		}
+		if elapsed := time.Since(start); elapsed < 100*time.Millisecond || elapsed > time.Second {
+			t.Fatalf("%s elapsed=%v, want one 150ms attempt", mode, elapsed)
+		}
+		select {
+		case err := <-closed:
+			if !errors.Is(err, io.EOF) {
+				t.Fatalf("%s proxy close: %v", mode, err)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("%s left a pending handshake", mode)
+		}
+	}
+}
+
 func TestHealthCheckClosesStalledProxyHandshake(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

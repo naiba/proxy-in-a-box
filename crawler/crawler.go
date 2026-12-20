@@ -204,12 +204,8 @@ func validator(id int, validateJobs chan proxyinabox.Proxy) {
 			continue
 		}
 		func() {
+			defer releaseQueuedCandidate(proxy)
 			defer pendingValidate.Delete(proxy)
-			defer func() {
-				if _, loaded := queuedCandidates.LoadAndDelete(proxy); loaded {
-					queuedCandidateCount.Add(-1)
-				}
-			}()
 
 			if proxyinabox.CI.IsIPLocked(p.IP) {
 				runtimeMetrics.skipIPLocked.Add(1)
@@ -243,7 +239,7 @@ func validator(id int, validateJobs chan proxyinabox.Proxy) {
 
 			body, requestErr := getURLThroughProxyWithRetryLimit(
 				verifyEndpoint,
-				time.Second*7,
+				configuredCandidateTimeout(),
 				proxy,
 				configuredHealthCheckRetries(),
 				configuredHealthResponseBodyLimit(),
@@ -320,7 +316,7 @@ func ValidateProxy(p proxyinabox.Proxy) (country string, delay int64, err error)
 
 	body, err := getURLThroughProxyWithRetryLimit(
 		verifyEndpoint,
-		time.Second*7,
+		configuredCandidateTimeout(),
 		proxy,
 		configuredHealthCheckRetries(),
 		configuredHealthResponseBodyLimit(),

@@ -123,10 +123,11 @@ verification:
   interval: 2h                 # routine checks for available proxies
   deep_check_interval: 24h     # additional TLS interception probe
   retries: 2                   # attempts per health-check round
+  candidate_timeout: 3s        # per candidate trace attempt; does not affect routine checks or deep TLS probes
   response_body_limit: 16384   # maximum health-check response bytes
   max_attempts_per_second: 50  # process-wide validation rate limit (maximum 1000)
   attempt_burst: 20            # token-bucket burst, capped at the rate limit
-  routine_reserved_workers: 4  # concurrency unavailable to source candidates
+  routine_reserved_workers: 4  # omit to reserve about 1/5 of the workers (6 for a pool of 32)
 
 # Source downloads (all optional; direct by default so bad proxies cannot delay them)
 source_fetch:
@@ -134,7 +135,7 @@ source_fetch:
   retries: 2                    # direct attempts (maximum 5)
   timeout: 20s                  # timeout per attempt
   response_body_limit: 4194304  # source response-body limit (default 4 MiB)
-  max_candidates_per_fetch: 200 # initial per-source validation admission limit
+  max_candidates_per_fetch: 200 # uniform per-source admission limit per fetch, maximum 10000
 
 # Headless browser for JS-rendered pages (optional)
 # Moli is included in the Docker image. For other installs, specify its path if needed.
@@ -144,7 +145,9 @@ moli:
 
 Failed endpoints back off for 30 minutes, 2 hours, 6 hours, and then 24 hours. Repeated candidates returned by a source respect the same delay instead of consuming bandwidth on every source refresh.
 
-Candidate endpoints are deduplicated before entering the in-memory queue. After a source has 100 completed candidate checks, its per-fetch admission limit automatically drops to 100, 50, or 25 when its yield over the latest 256 results is below 1%, 0.5%, or 0.25%. The rolling window keeps sampling low-yield sources and automatically restores their limit if quality recovers. Runtime statistics expose the last-second, 60-second average and 60-second peak attempt rates; the token bucket prevents immediately failing endpoints from turning a concurrency limit into an unbounded request rate.
+Fetch intervals are measured from the start of each fetch. Slow downloads skip missed ticks rather than overlapping. Fetches continue even when all validators are busy. Each source holds one bounded batch of deduplicated candidates. Successful refreshes replace only unsent candidates; failed fetches leave the previous batch intact. Nonempty sources take turns sending one candidate at a time. Yield over the last 256 checks is for reporting only and never affects limits or order.
+
+`/api/sources` reports the current `candidate_pending` count and cumulative `candidate_superseded` count per source. In `/api/stats`, `candidate_queue` is the sum of pending candidates across sources, excluding work already handed to validators. Shared concurrency and token-bucket limits still apply.
 
 ## Proxy Sources
 

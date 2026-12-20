@@ -149,19 +149,18 @@ func TestValidator_ReleasesPendingValidationForCachedProxy(t *testing.T) {
 	ValidateJobs = jobs
 	p := proxyinabox.Proxy{IP: "2.2.2.3", Port: "8080", Protocol: "http"}
 
-	go validator(1, jobs)
 	jobs <- p
 	close(jobs)
+	validator(1, jobs)
 
 	select {
 	case <-cache.hasProxyHit:
-	case <-time.After(time.Second):
+	default:
 		t.Fatal("validator did not check the cached proxy")
 	}
-	waitFor(t, func() bool {
-		_, pending := pendingValidate.Load(p.URI())
-		return !pending
-	})
+	if _, pending := pendingValidate.Load(p.URI()); pending {
+		t.Fatal("cached proxy still pending after worker exit")
+	}
 }
 
 func TestValidator_ReleasesPendingValidationWhenIPLocked(t *testing.T) {
@@ -180,19 +179,18 @@ func TestValidator_ReleasesPendingValidationWhenIPLocked(t *testing.T) {
 	ValidateJobs = jobs
 	p := proxyinabox.Proxy{IP: "2.2.2.4", Port: "8080", Protocol: "http"}
 
-	go validator(1, jobs)
 	jobs <- p
 	close(jobs)
+	validator(1, jobs)
 
 	select {
 	case <-cache.lockedHit:
-	case <-time.After(time.Second):
+	default:
 		t.Fatal("validator did not check the lock state")
 	}
-	waitFor(t, func() bool {
-		_, pending := pendingValidate.Load(p.URI())
-		return !pending
-	})
+	if _, pending := pendingValidate.Load(p.URI()); pending {
+		t.Fatal("locked proxy still pending after worker exit")
+	}
 }
 
 func TestVerify_DeduplicatesConcurrentRunsByURI(t *testing.T) {

@@ -42,10 +42,11 @@ type Conf struct {
 		RequestTimeout        time.Duration `mapstructure:"request_timeout"`
 		TargetFailureTTL      time.Duration `mapstructure:"target_failure_ttl"`
 	} `mapstructure:"upstream"`
-	// Verification controls recurring health checks. Zero values use the
+	// Verification controls candidate and recurring health checks. Zero values use the
 	// conservative defaults defined by the crawler and service packages.
 	Verification struct {
 		Interval               time.Duration `mapstructure:"interval"`
+		CandidateTimeout       time.Duration `mapstructure:"candidate_timeout"`
 		DeepCheckInterval      time.Duration `mapstructure:"deep_check_interval"`
 		Retries                int           `mapstructure:"retries"`
 		ResponseBodyLimit      int64         `mapstructure:"response_body_limit"`

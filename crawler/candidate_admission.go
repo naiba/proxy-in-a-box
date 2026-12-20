@@ -21,6 +21,8 @@ type SourceCandidateStats struct {
 	RecentSuccess uint64  `json:"candidate_recent_success"`
 	RecentYield   float64 `json:"candidate_recent_yield"`
 	CurrentLimit  int     `json:"candidate_limit"`
+	Pending       int     `json:"candidate_pending"`
+	Superseded    uint64  `json:"candidate_superseded"`
 	Admitted      uint64  `json:"candidate_admitted"`
 	Capped        uint64  `json:"candidate_capped"`
 	Filtered      uint64  `json:"candidate_filtered"`
@@ -31,6 +33,8 @@ type sourceCandidateCounter struct {
 	checks         uint64
 	success        uint64
 	failure        uint64
+	pending        int
+	superseded     uint64
 	admitted       uint64
 	capped         uint64
 	filtered       uint64
@@ -60,25 +64,6 @@ func configuredMaxCandidatesPerFetch() int {
 	return limit
 }
 
-func sourceCandidateLimit(counter sourceCandidateCounter) int {
-	limit := configuredMaxCandidatesPerFetch()
-	if counter.recentCount < 100 {
-		return limit
-	}
-	// Once a source has enough samples, spend less validation traffic on very
-	// low-yield feeds while continuing to sample them for recovery.
-	switch {
-	case counter.recentSuccess*400 < counter.recentCount: // below 0.25%
-		return max(1, limit/8)
-	case counter.recentSuccess*200 < counter.recentCount: // below 0.5%
-		return max(1, limit/4)
-	case counter.recentSuccess*100 < counter.recentCount: // below 1%
-		return max(1, limit/2)
-	default:
-		return limit
-	}
-}
-
 func sourceCandidateSnapshot(source string) SourceCandidateStats {
 	sourceCandidateCounters.RLock()
 	counter := sourceCandidateCounters.bySource[source]
@@ -99,8 +84,9 @@ func sourceCandidateSnapshot(source string) SourceCandidateStats {
 		Checks: copy.checks, Success: copy.success, Failure: copy.failure,
 		Yield: yield, RecentChecks: uint64(copy.recentCount),
 		RecentSuccess: uint64(copy.recentSuccess), RecentYield: recentYield,
-		CurrentLimit: sourceCandidateLimit(copy),
-		Admitted:     copy.admitted, Capped: copy.capped,
+		CurrentLimit: configuredMaxCandidatesPerFetch(),
+		Pending:      copy.pending, Superseded: copy.superseded,
+		Admitted: copy.admitted, Capped: copy.capped,
 		Filtered: copy.filtered, Duplicate: copy.duplicate,
 	}
 }
@@ -145,43 +131,54 @@ func recordSourceCandidateResult(source string, success bool) {
 	})
 }
 
-func enqueueSourceCandidates(source string, proxies []proxyinabox.Proxy) {
-	limit := sourceCandidateSnapshot(source).CurrentLimit
+func releaseQueuedCandidate(uri string) {
+	if _, loaded := queuedCandidates.LoadAndDelete(uri); loaded {
+		queuedCandidateCount.Add(-1)
+	}
+}
+
+// Retain only a bounded sample, not the backing array of a whole source download.
+func admitCandidates(source string, proxies []proxyinabox.Proxy) []proxyinabox.Proxy {
+	limit := configuredMaxCandidatesPerFetch()
 	rand.Shuffle(len(proxies), func(i, j int) { proxies[i], proxies[j] = proxies[j], proxies[i] })
-	admitted := 0
-	for i := range proxies {
-		if admitted >= limit {
-			remaining := uint64(len(proxies) - i)
-			updateSourceCandidateCounter(source, func(counter *sourceCandidateCounter) { counter.capped += remaining })
+	batch := make([]proxyinabox.Proxy, 0, min(limit, len(proxies)))
+	var filtered, duplicate, capped uint64
+	for i, p := range proxies {
+		if len(batch) == limit {
+			capped = uint64(len(proxies) - i)
 			break
 		}
-		p := proxies[i]
-		if p.Source == "" {
-			p.Source = source
-		}
+		p.Source = source
 		p.IP = strings.TrimSpace(p.IP)
 		proxyURI := p.URI()
 		if proxyinabox.CI.IsIPLocked(p.IP) {
-			updateSourceCandidateCounter(source, func(counter *sourceCandidateCounter) { counter.filtered++ })
+			filtered++
 			continue
 		}
 		if proxyinabox.CI.HasProxy(proxyURI) {
 			candidateFailures.clear(proxyURI)
-			updateSourceCandidateCounter(source, func(counter *sourceCandidateCounter) { counter.filtered++ })
+			filtered++
 			continue
 		}
 		if !proxyinabox.CI.IsProxyValidationDue(proxyURI) || !candidateFailures.isDue(proxyURI, time.Now()) {
-			updateSourceCandidateCounter(source, func(counter *sourceCandidateCounter) { counter.filtered++ })
+			filtered++
 			continue
 		}
 		if _, loaded := queuedCandidates.LoadOrStore(proxyURI, struct{}{}); loaded {
-			runtimeMetrics.skipDuplicate.Add(1)
-			updateSourceCandidateCounter(source, func(counter *sourceCandidateCounter) { counter.duplicate++ })
+			duplicate++
 			continue
 		}
 		queuedCandidateCount.Add(1)
-		ValidateJobs <- p
-		admitted++
-		updateSourceCandidateCounter(source, func(counter *sourceCandidateCounter) { counter.admitted++ })
+		batch = append(batch, p)
 	}
+	runtimeMetrics.skipDuplicate.Add(duplicate)
+	updateSourceCandidateCounter(source, func(c *sourceCandidateCounter) {
+		c.superseded += uint64(c.pending)
+		c.pending = len(batch)
+		c.admitted += uint64(len(batch))
+		c.filtered += filtered
+		c.duplicate += duplicate
+		c.capped += capped
+	})
+	return batch
 }

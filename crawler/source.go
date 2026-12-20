@@ -1,6 +1,7 @@
 package crawler
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -125,8 +126,14 @@ func FetchAllSources(sources []Source) {
 	}
 	sourceStatusesMu.Unlock()
 
+	if len(sources) == 0 {
+		return
+	}
+	ctx := context.Background()
+	updates := make(chan candidateBatch)
+	go dispatchCandidates(ctx, updates, ValidateJobs)
 	for i, src := range sources {
-		go fetchSource(src, i)
+		go fetchSource(ctx, src, i, updates)
 	}
 }
 
@@ -181,10 +188,11 @@ func UpdateSourceAvailableCounts(proxies []proxyinabox.Proxy) {
 	}
 }
 
-func fetchSource(src Source, statusIndex int) {
+func fetchSource(ctx context.Context, src Source, statusIndex int, updates chan<- candidateBatch) {
 	interval := src.intervalDuration()
-	for {
-		candidateFailures.prune(time.Now())
+	for ctx.Err() == nil {
+		started := time.Now()
+		candidateFailures.prune(started)
 		var proxies []proxyinabox.Proxy
 		var err error
 
@@ -207,10 +215,19 @@ func fetchSource(src Source, statusIndex int) {
 		} else {
 			fmt.Printf("[PIAB] %s [✅] fetched %d proxies\n", src.Name, len(proxies))
 			updateSourceStatus(statusIndex, len(proxies), nil)
-			enqueueSourceCandidates(src.Name, proxies)
+			select {
+			case updates <- candidateBatch{source: src.Name, proxies: proxies}:
+			case <-ctx.Done():
+				return
+			}
 		}
 
-		time.Sleep(interval)
+		// Measure from fetch start. Skip missed ticks instead of overlapping slow downloads.
+		select {
+		case <-time.After(interval - time.Since(started)%interval):
+		case <-ctx.Done():
+			return
+		}
 	}
 }
 

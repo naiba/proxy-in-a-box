@@ -105,7 +105,9 @@ func Init() {
 	validationSlots = make(chan struct{}, workers)
 	candidateSlots = make(chan struct{}, workers-reserved)
 	validationAttemptLimiter = newAttemptRateLimiter(rate, burst, time.Now())
-	ValidateJobs = make(chan proxyinabox.Proxy, workers*2)
+	// The per-source queue is the only waiting buffer. A second FIFO here
+	// would let the first source monopolize workers across refreshes.
+	ValidateJobs = make(chan proxyinabox.Proxy)
 	for i := 1; i <= workers; i++ {
 		go validator(i, ValidateJobs)
 	}
