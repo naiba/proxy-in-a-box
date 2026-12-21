@@ -125,6 +125,15 @@ tr:hover td{background:#ffffff06}
     <div class="stat-card"><div class="label">Canceled after</div><div class="sub" id="cancellationTimes"></div><div class="sub" id="cancellationAttempts"></div></div>
   </div>
 
+  <div class="section"><h2>Business exit routing · since start</h2></div>
+  <div class="stats">
+    <div class="stat-card"><div class="label">Connections in use</div><div class="value" id="routingInUse">—</div><div class="sub" id="routingLimits"></div></div>
+    <div class="stat-card"><div class="label">Preferred exits</div><div class="value" id="preferredCount">—</div><div class="sub" id="preferredActivity"></div></div>
+    <div class="stat-card"><div class="label">Regular exits</div><div class="value" id="regularCount">—</div><div class="sub" id="regularActivity"></div></div>
+    <div class="stat-card"><div class="label">Exploration exits</div><div class="value" id="explorationCount">—</div><div class="sub" id="explorationActivity"></div></div>
+    <div class="stat-card"><div class="label">Degraded · fallback only</div><div class="value" id="degradedCount">—</div><div class="sub" id="degradedActivity"></div></div>
+  </div>
+
   <div class="section"><h2>Maintenance</h2></div>
   <div class="stats">
     <div class="stat-card status-gray" id="cardChecksDue" title="Endpoints ready for a periodic health check; actively blocked IPs are excluded"><div class="label">Checks Due <span class="status-pill" id="statusChecksDue">Collecting</span></div><div class="value" id="statChecksDue">—</div><div class="sub" id="statChecksDueSub">healthy / retry ready</div></div>
@@ -149,7 +158,10 @@ tr:hover td{background:#ffffff06}
       <th data-col="protocol">Protocol<span class="sort-arrow">▲</span></th>
       <th data-col="country">Country<span class="sort-arrow">▲</span></th>
       <th data-col="source">Source<span class="sort-arrow">▲</span></th>
-      <th data-col="delay">Delay<span class="sort-arrow">▲</span></th>
+      <th data-col="routing_tier">Tier<span class="sort-arrow">▲</span></th>
+      <th data-col="active_connections">In use<span class="sort-arrow">▲</span></th>
+      <th data-col="business_setup_ms" title="Weighted TCP and proxy handshake time on successful business dials">Setup<span class="sort-arrow">▲</span></th>
+      <th data-col="delay">Probe<span class="sort-arrow">▲</span></th>
       <th data-col="last_verify">Verified<span class="sort-arrow">▲</span></th>
       <th data-col="consecutive_failures">Failures<span class="sort-arrow">▲</span></th>
     </tr></thead><tbody id="proxiesBody"></tbody></table>
@@ -266,7 +278,15 @@ tr:hover td{background:#ffffff06}
     document.getElementById('recentForwardReasons').textContent=['Endpoint circuits opened: '+(recent.endpoint_circuits_opened||0)].concat(errors.map(function(key){return key.replace(/_/g,' ')+': '+reasons[key]})).join(' · ');
 
     document.getElementById('recentHedges').textContent=(recent.hedge_wins||0)+' / '+(recent.hedged_dials||0);
-    document.getElementById('hedgePolicy').textContent=policy.hedge_delay_ms?'Delay: '+latency(policy.hedge_delay_ms)+' · up to two simultaneous exits':'Disabled';
+    var adaptive=policy.adaptive_hedge_ms, routing=stats.routing||{}, tiers=routing.tiers||{};
+    document.getElementById('hedgePolicy').textContent=adaptive?'Adaptive · up to two simultaneous exits':policy.hedge_delay_ms?'Delay: '+latency(policy.hedge_delay_ms)+' · up to two simultaneous exits':'Disabled';
+    document.getElementById('routingInUse').textContent=routing.in_use??'—';
+    document.getElementById('routingLimits').textContent=routing.window_ms?'Per exit: '+routing.per_endpoint_concurrency+' concurrent · '+routing.starts_per_window+' starts per '+latency(routing.window_ms):'';
+    ['preferred','regular','exploration','degraded'].forEach(function(tier){
+      var bucket=tiers[tier]||{};
+      document.getElementById(tier+'Count').textContent=bucket.available??'—';
+      document.getElementById(tier+'Activity').textContent='Reserved: '+(bucket.reservations||0)+' · connected: '+(bucket.dial_successes||0)+' · transport failures: '+(bucket.transport_failures||0)+(adaptive?' · hedge: '+latency(adaptive[tier]):'');
+    });
     var stages=recent.canceled_by_stage||{},buckets=recent.canceled_after_buckets||[],attempts=recent.canceled_by_attempts_started||[];
     document.getElementById('recentCanceled').textContent=reasons.client_canceled||0;
     document.getElementById('cancellationStages').textContent=Object.keys(stages).map(function(k){return k.replace(/_/g,' ')+': '+stages[k]}).join(' · ');
@@ -363,7 +383,7 @@ tr:hover td{background:#ffffff06}
   function sortProxies(){
     proxiesData.sort(function(a,b){
       var va=a[sortCol],vb=b[sortCol];
-      if(sortCol==='delay'||sortCol==='consecutive_failures'){va=Number(va)||0;vb=Number(vb)||0}
+      if(['delay','business_setup_ms','active_connections','consecutive_failures'].includes(sortCol)){va=Number(va)||0;vb=Number(vb)||0}
       else if(sortCol==='last_verify'){va=new Date(va||0).getTime();vb=new Date(vb||0).getTime()}
       else{va=String(va||'').toLowerCase();vb=String(vb||'').toLowerCase()}
       if(va<vb)return sortAsc?-1:1;
@@ -375,11 +395,13 @@ tr:hover td{background:#ffffff06}
   function renderProxies(){
     sortProxies();
     var tb=document.getElementById('proxiesBody'),html='';
-    if(!proxiesData.length){tb.innerHTML='<tr><td colspan="8" style="color:var(--text-dim);text-align:center;padding:20px">No proxies in pool</td></tr>';return}
+    if(!proxiesData.length){tb.innerHTML='<tr><td colspan="11" style="color:var(--text-dim);text-align:center;padding:20px">No proxies in pool</td></tr>';return}
     for(var i=0;i<proxiesData.length;i++){
       var p=proxiesData[i],proto=(p.protocol||'http').toLowerCase(),f=p.consecutive_failures||0;
       var fStyle=f>=3?'color:var(--red);font-weight:700':f>0?'color:var(--orange)':'color:var(--text-dim)';
-      html+='<tr><td>'+p.ip+'</td><td>'+p.port+'</td><td><span class="proto-badge '+protoClass(proto)+'">'+proto+'</span></td><td>'+(p.country||'—')+'</td><td>'+p.source+'</td><td>'+(p.delay||0)+'ms</td><td>'+relTime(p.last_verify)+'</td><td style="'+fStyle+'">'+f+'</td></tr>';
+      var tier=['preferred','regular','exploration','degraded'].includes(p.routing_tier)?p.routing_tier:'—';
+      var setup=p.business_setup_ms==null?'—':Number(p.business_setup_ms)+'ms';
+      html+='<tr><td>'+p.ip+'</td><td>'+p.port+'</td><td><span class="proto-badge '+protoClass(proto)+'">'+proto+'</span></td><td>'+(p.country||'—')+'</td><td>'+p.source+'</td><td>'+tier+'</td><td>'+(Number(p.active_connections)||0)+'</td><td>'+setup+'</td><td>'+(p.delay||0)+'ms</td><td>'+relTime(p.last_verify)+'</td><td style="'+fStyle+'">'+f+'</td></tr>';
     }
     tb.innerHTML=html;
     // update sort headers

@@ -34,7 +34,7 @@ func newTestCache(t *testing.T) *MemCache {
 			index: make(map[string]struct{}),
 		},
 		domains: &domainScheduling{
-			dl:             make(map[string][]*proxyEntry),
+			dl:             make(map[string][]targetUse),
 			targetFailures: make(map[string]map[string]time.Time),
 			failureTTL:     defaultTargetFailureTTL,
 		},
@@ -706,7 +706,7 @@ func TestLoadExcludesBlockedIPs(t *testing.T) {
 			pl:    make([]*proxyEntry, 0),
 			index: make(map[string]struct{}),
 		},
-		domains: &domainScheduling{dl: make(map[string][]*proxyEntry)},
+		domains: &domainScheduling{dl: make(map[string][]targetUse)},
 	}
 	c.load()
 

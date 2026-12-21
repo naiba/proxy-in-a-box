@@ -336,7 +336,7 @@ func TestAttemptFailureAttribution(t *testing.T) {
 	scheduler, calls := sequenceScheduler("http://127.0.0.1:80", "http://127.0.0.1:80")
 	m := &MITM{Scheduler: scheduler, OnEndpointResult: func(_ string, _ time.Time, success bool) bool { return !success }}
 	req, o, finish := m.beginRequest(httptest.NewRequest("GET", "http://target.test/", nil), false)
-	_, err := m.tryUpstreams(req, o, func(*url.URL) error { return &proxyTCPError{cause: syscall.ECONNREFUSED} })
+	_, _, err := m.tryUpstreams(req, o, func(*url.URL, *dialTiming) error { return &proxyTCPError{cause: syscall.ECONNREFUSED} })
 	finish()
 	s := m.RequestDiagnostics(time.Now()).All
 	if err == nil || calls.Load() != 3 || s.Failures["connect_refused"] != 1 || s.Failures["schedule"] != 1 || s.EndpointTrips != 1 || s.Exhausted != 0 {

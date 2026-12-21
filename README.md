@@ -113,7 +113,7 @@ enable_mitm: false
 upstream:
   max_attempts: 5              # distinct exits for bodyless GET/HEAD/OPTIONS/TRACE and CONNECT setup (max 10)
   connect_timeout: 2s          # TCP connection timeout to an upstream proxy
-  hedge_delay: 600ms           # CONNECT only; negative disables, zero uses the default
+  hedge_delay: 0s              # CONNECT: zero or omitted adapts by tier; positive fixes the delay, negative disables
   handshake_timeout: 7s        # CONNECT/SOCKS/TLS handshake timeout
   response_header_timeout: 12s # response-header timeout
   request_timeout: 20s         # timeout for one upstream HTTP attempt
@@ -153,7 +153,13 @@ By default the proxy tries up to five different exits. Only bodyless safe method
 
 Two consecutive independent connection or handshake failures within an hour suspend a single protocol/IP/port. Overlapping failures count once. A successful connection or health check resets the streak. After a one-minute cooldown, the next routine sweep checks the endpoint before restoring it. Business requests never trigger an IP-wide ban. Client cancellation and overall budget expiry do not penalize proxies.
 
-For a slow CONNECT handshake, a second exit may start after `hedge_delay`. At most two handshakes run at once and both count toward `max_attempts`. Only the winning tunnel carries client data. Canceled competitors are closed without reporting a failure. Regular HTTP requests never run in parallel. An endpoint with a recent transport failure is a fallback for ten minutes unless it recovers sooner. This does not affect source scheduling.
+Business routing tracks each protocol/IP/port independently of source yield. Each selection draws from preferred, regular and exploration tiers with initial probabilities of 70%, 20% and 10%. If that tier is unavailable, selection falls back in order: preferred, regular, exploration, degraded. Within a tier, recent success for the target, fast setup and low load improve priority. The same IP cannot be reused for one target within three seconds. Each endpoint allows three concurrent connections and four reservations per rolling three seconds. Established tunnels hold a slot until closed.
+
+Preferred exits require at least three business successes, an effective success weight of at least 2.3, at least 80% weighted success and mean TCP plus proxy handshake time at most 1.2 seconds. Evidence halves every 30 minutes and each new observation discounts previous samples by another 12.5%. Transport failures demote an endpoint for ten minutes unless a business dial succeeds sooner. Routine verification resets the circuit streak but earns no business credit. Removed endpoints have to earn promotion again. Routing history is in memory; a restart begins with exploration.
+
+CONNECT waits 550ms for a preferred exit, 350ms for a regular one or 250ms for an exploratory or degraded one before starting another dial. A positive `hedge_delay` keeps a fixed delay. At most two handshakes run at once and both count toward `max_attempts`. Only the winning tunnel carries client data. Canceled competitors are closed without reporting a failure. Regular HTTP requests never run in parallel.
+
+The `routing` field of `/api/stats` shows occupied slots, limits and endpoint counts per tier. `reservations`, `dial_successes` and `transport_failures` accumulate by tier at selection time. Reservations include subsequently canceled dials; cancellations and destination rejections are not endpoint transport failures. See `request_stats.diagnostics.adaptive_hedge_ms` for adaptive delays. `/api/proxies` exposes `routing_tier`, `active_connections` and `business_setup_ms` (null without recent measurements) separately from verification delay. Target history is not exposed.
 
 `hedged_dials` counts overlapping launches and `hedge_wins` counts those that established the client tunnel. Success is attributed to the winning launch number. Client cancellations are grouped by stage (`canceled_by_stage`), attempts started (array index starts at zero), and elapsed time (`canceled_after_buckets`: ≤1s, 1–3s, 3–5s, 5–10s, >10s, inclusive upper bounds).
 

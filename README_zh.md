@@ -113,7 +113,7 @@ enable_mitm: false
 upstream:
   max_attempts: 5              # 无请求体的 GET/HEAD/OPTIONS/TRACE 及 CONNECT 建连，最多 10 个不同出口
   connect_timeout: 2s          # 连接上游代理的 TCP 超时
-  hedge_delay: 600ms           # 仅用于 CONNECT；负值关闭，零值使用默认延迟
+  hedge_delay: 0s              # CONNECT：零值或省略时自适应，正值固定延迟，负值关闭
   handshake_timeout: 7s        # CONNECT/SOCKS/TLS 握手超时
   response_header_timeout: 12s # 等待响应头超时
   request_timeout: 20s         # 单次 HTTP 上游请求超时
@@ -153,7 +153,13 @@ moli:
 
 同一协议、IP 和端口在一小时内连续两次独立连接或握手失败后暂停调度；重叠请求合并计数，成功建连或复检通过会清零。冷却一分钟后由下一轮例行复检处理，成功才恢复。不会因业务连接失败封锁整个 IP。客户端取消和总预算耗尽不惩罚代理。
 
-CONNECT 建连超过 `hedge_delay` 后可启动第二个出口，同时最多两个，两者都计入 `max_attempts`。只有胜出的隧道传输客户端数据，取消的竞争连接会关闭且不记失败。普通 HTTP 不并行转发。近期连接或握手失败的端点在 10 分钟内仅作备选，成功后提前恢复优先级，不影响来源调度。
+业务调度按协议、IP、端口记录连接表现，不读取来源命中率。每次选择优质、普通、探索层的初始概率分别为 70%、20%、10%，所选层没有可用端点时按优质、普通、探索、降级顺序回退。同层优先考虑近期成功访问过该目标、连接快且负载低的端点。同一目标 3 秒内不重复使用同一个 IP；每个端点最多 3 个并发连接，滚动 3 秒内最多预留 4 次。已建立的隧道占用名额直到关闭。
+
+至少 3 次业务连接成功、近期有效成功权重 ≥2.3、加权成功率 ≥80%、平均 TCP 与代理握手合计 ≤1.2 秒才可进入优质层。历史权重每 30 分钟减半，每个新样本再折减旧样本 12.5%。传输失败后 10 分钟内仅作备选，业务成功可提前解除降级。复检成功只重置熔断计数，不计业务成功；移出池后再次入池需要重新积累成功记录。业务历史只保存在内存中，重启后从探索层开始。
+
+CONNECT 等待时间按当前在途出口分层：优质 550ms、普通 350ms、探索或降级 250ms。显式设置正数 `hedge_delay` 时仍使用固定延迟。最多两个出口同时建连，都计入 `max_attempts`。只有胜出的隧道传输客户端数据，取消的竞争连接会关闭且不记失败。普通 HTTP 不并行转发。
+
+`/api/stats` 的 `routing` 提供当前占用名额、限制和分层端点数。按预留时所在层累计 `reservations`、`dial_successes`、`transport_failures`；预留包含随后被取消的尝试，取消和目标拒绝不计入端点传输失败。自适应延迟见 `request_stats.diagnostics.adaptive_hedge_ms`。`/api/proxies` 分开显示 `routing_tier`、`active_connections`、`business_setup_ms`（无近期测量时为 null）与验证延迟，不公开访问目标历史。
 
 `hedged_dials` 为并行启动次数，`hedge_wins` 为其中成功建立客户端隧道的次数。成功按胜出连接的启动序号归类。客户端取消按阶段（`canceled_by_stage`）、已启动尝试数（数组下标从 0 开始）及耗时（`canceled_after_buckets`：≤1 秒、1～3 秒、3～5 秒、5～10 秒、>10 秒，分界值归入较短区间）统计。
 

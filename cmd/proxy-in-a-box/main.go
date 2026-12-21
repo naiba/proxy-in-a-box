@@ -228,6 +228,7 @@ var rootCmd = &cobra.Command{
 			stats := map[string]interface{}{
 				"version":     version,
 				"database":    pool.DatabaseStats(),
+				"routing":     pool.RoutingStats(),
 				"total":       len(proxies),
 				"quarantined": maintenance.QuarantinedReady + maintenance.QuarantinedWaiting,
 				"maintenance": maintenance,
@@ -249,7 +250,7 @@ var rootCmd = &cobra.Command{
 
 		// API: 全量代理列表
 		managerHttpServer.HandleFunc("/api/proxies", func(w http.ResponseWriter, r *http.Request) {
-			proxies := proxyinabox.CI.GetAllProxies()
+			proxies := pool.RoutedProxies()
 
 			var blockedIPs []proxyinabox.BlockedIP
 			proxyinabox.DB.Find(&blockedIPs)
@@ -259,6 +260,7 @@ var rootCmd = &cobra.Command{
 			}
 
 			type proxyJSON struct {
+				service.EndpointRouting
 				IP                  string `json:"ip"`
 				Port                string `json:"port"`
 				Protocol            string `json:"protocol"`
@@ -271,6 +273,7 @@ var rootCmd = &cobra.Command{
 			result := make([]proxyJSON, len(proxies))
 			for i, p := range proxies {
 				result[i] = proxyJSON{
+					EndpointRouting:     p.EndpointRouting,
 					IP:                  p.IP,
 					Port:                p.Port,
 					Protocol:            p.Protocol,
@@ -386,8 +389,7 @@ func newMITM(pool *service.MemCache) *mitm.MITM {
 		EnableMITM:                    proxyinabox.Config.EnableMITM,
 		HTTPAddr:                      httpProxyAddr,
 		HTTPSAddr:                     httpsProxyAddr,
-		Scheduler:                     pool.PickProxy,
-		OnEndpointResult:              pool.RecordEndpointResult,
+		ReserveExit:                   pool.ReserveExit,
 		UpstreamTotalTimeout:          proxyinabox.Config.Upstream.TotalTimeout,
 		UpstreamHedgeDelay:            proxyinabox.Config.Upstream.HedgeDelay,
 		MaxUpstreamAttempts:           proxyinabox.Config.Upstream.MaxAttempts,

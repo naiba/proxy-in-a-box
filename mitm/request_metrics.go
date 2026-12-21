@@ -4,6 +4,8 @@ import (
 	"math"
 	"sync"
 	"time"
+
+	"github.com/naiba/proxyinabox/routing"
 )
 
 // One observation per completed HTTP exchange or CONNECT setup. A tunnel's
@@ -58,12 +60,13 @@ type requestMetrics struct {
 }
 
 type RequestDiagnostics struct {
-	All            RequestOutcomes `json:"all"`
-	Recent         RequestOutcomes `json:"recent_60m"`
-	MaxAttempts    int             `json:"max_attempts"`
-	ConnectTimeout int64           `json:"connect_timeout_ms"`
-	TotalTimeout   int64           `json:"total_timeout_ms"`
-	HedgeDelay     int64           `json:"hedge_delay_ms"`
+	All             RequestOutcomes        `json:"all"`
+	Recent          RequestOutcomes        `json:"recent_60m"`
+	MaxAttempts     int                    `json:"max_attempts"`
+	ConnectTimeout  int64                  `json:"connect_timeout_ms"`
+	TotalTimeout    int64                  `json:"total_timeout_ms"`
+	HedgeDelay      int64                  `json:"hedge_delay_ms"`
+	AdaptiveHedgeMS map[routing.Tier]int64 `json:"adaptive_hedge_ms,omitempty"`
 }
 
 func (m *requestMetrics) record(o requestObservation, now time.Time) {
@@ -211,9 +214,17 @@ func (m *MITM) RequestDiagnostics(now time.Time) RequestDiagnostics {
 		}
 	}
 	metrics.mu.Unlock()
-	return RequestDiagnostics{
+	diagnostics := RequestDiagnostics{
 		All: all.snapshot(), Recent: recent.snapshot(), MaxAttempts: m.upstreamAttemptLimit(),
 		ConnectTimeout: m.upstreamConnectTimeout().Milliseconds(), TotalTimeout: m.upstreamTotalTimeout().Milliseconds(),
 		HedgeDelay: m.hedgeDelay().Milliseconds(),
 	}
+	if m.ReserveExit != nil && m.UpstreamHedgeDelay == 0 {
+		diagnostics.HedgeDelay = 0
+		diagnostics.AdaptiveHedgeMS = make(map[routing.Tier]int64)
+		for _, tier := range []routing.Tier{routing.Preferred, routing.Regular, routing.Exploration, routing.Degraded} {
+			diagnostics.AdaptiveHedgeMS[tier] = m.hedgeDelayFor(tier).Milliseconds()
+		}
+	}
+	return diagnostics
 }

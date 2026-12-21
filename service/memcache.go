@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/naiba/proxyinabox"
+	"github.com/naiba/proxyinabox/routing"
 	"gorm.io/gorm"
 )
 
@@ -40,8 +41,11 @@ func retryBackoffForFailure(failures int) time.Duration {
 }
 
 type proxyEntry struct {
-	p *proxyinabox.Proxy
-	n int64
+	// Protocol/IP/port are immutable for this entry. Avoid building a URI
+	// for every candidate on every selection while the pool is locked.
+	uri string
+	p   *proxyinabox.Proxy
+	n   int64
 	// Guarded by proxies.l; scoped to this exact protocol/IP/port.
 	lastDialFailure time.Time
 	lastDialSuccess time.Time
@@ -89,9 +93,14 @@ type proxyList struct {
 	index         map[string]struct{}
 }
 
+type targetUse struct {
+	ip      string
+	started time.Time
+}
+
 type domainScheduling struct {
 	l              sync.Mutex
-	dl             map[string][]*proxyEntry
+	dl             map[string][]targetUse
 	targetFailures map[string]map[string]time.Time
 	failureTTL     time.Duration
 }
@@ -102,6 +111,7 @@ type MemCache struct {
 	lockedIPs       sync.Map
 	proxyRetryAfter sync.Map
 	failureMu       lifecycleWriter
+	business        businessRouting
 }
 
 func NewMemCache() *MemCache {
@@ -111,7 +121,7 @@ func NewMemCache() *MemCache {
 			index: make(map[string]struct{}),
 		},
 		domains: &domainScheduling{
-			dl:             make(map[string][]*proxyEntry),
+			dl:             make(map[string][]targetUse),
 			targetFailures: make(map[string]map[string]time.Time),
 			failureTTL:     configuredTargetFailureTTL(),
 		},
@@ -148,8 +158,9 @@ func (c *MemCache) load() {
 	}
 	c.proxies.l.Lock()
 	for i := range ps {
-		c.proxies.pl = append(c.proxies.pl, &proxyEntry{p: &ps[i]})
-		c.proxies.index[ps[i].URI()] = struct{}{}
+		uri := ps[i].URI()
+		c.proxies.pl = append(c.proxies.pl, &proxyEntry{p: &ps[i], uri: uri})
+		c.proxies.index[uri] = struct{}{}
 	}
 	c.proxies.l.Unlock()
 	fmt.Println("[PIAB]", "cache", "[✅]", "load", len(ps), "items!")
@@ -161,10 +172,9 @@ func (c *MemCache) gc(dur time.Duration) {
 		for range ticker.C {
 			num := 0
 			nowTime := time.Now()
-			now := nowTime.Unix()
 			c.domains.l.Lock()
 			for k, v := range c.domains.dl {
-				c.domains.dl[k] = slices.DeleteFunc(v, func(e *proxyEntry) bool { return now-e.getN() >= 3 })
+				c.domains.dl[k] = slices.DeleteFunc(v, func(e targetUse) bool { return nowTime.Sub(e.started) >= endpointWindow })
 				num += len(v) - len(c.domains.dl[k])
 				if len(c.domains.dl[k]) == 0 {
 					delete(c.domains.dl, k)
@@ -183,6 +193,9 @@ func (c *MemCache) gc(dur time.Duration) {
 				}
 			}
 			c.domains.l.Unlock()
+			c.proxies.l.Lock()
+			c.business.prune(nowTime)
+			c.proxies.l.Unlock()
 			fmt.Println("[PIAB]", "cache GC", "[🚮]", "clean", num, "items.")
 		}
 	}()
@@ -200,7 +213,7 @@ func (c *MemCache) RandomProxy() (string, bool) {
 	for offset := range len(c.proxies.pl) {
 		e := c.proxies.pl[(start+offset)%len(c.proxies.pl)]
 		if !e.quarantining {
-			return e.p.URI(), true
+			return e.uri, true
 		}
 	}
 	return "", false
@@ -216,7 +229,7 @@ func (c *MemCache) GetProxy() (string, bool) {
 		e := c.proxies.pl[c.proxies.getProxyIndex]
 		c.proxies.getProxyIndex++
 		if !e.quarantining {
-			return e.p.URI(), true
+			return e.uri, true
 		}
 	}
 	return "", false
@@ -257,39 +270,44 @@ func (c *MemCache) GetAllProxies() []proxyinabox.Proxy {
 	return result
 }
 
+// PickProxy keeps the non-owning Cache API. Forwarding uses ReserveExit.
 func (c *MemCache) PickProxy(req *http.Request) (string, error) {
+	exit, err := c.pickExit(req, nil, "")
+	return exit.URI, err
+}
+
+func (c *MemCache) pickExit(req *http.Request, tried map[string]struct{}, want routing.Tier) (routing.Lease, error) {
 	c.proxies.l.Lock()
 	defer c.proxies.l.Unlock()
 
 	length := len(c.proxies.pl)
 	domain := req.Host
-	now := time.Now().Unix()
 	if length == 0 {
-		return "", fmt.Errorf("%s", "There is no proxy in the proxy pool.")
+		return routing.Lease{}, errors.New("There is no proxy in the proxy pool.")
 	}
 
 	candidate := make(map[string]struct{})
 	if err := req.Context().Err(); err != nil {
-		return "", err
+		return routing.Lease{}, err
 	}
 	c.domains.l.Lock()
 	defer c.domains.l.Unlock()
 
-	// Rebuild instead of deleting from one slice using indexes from a sorted
-	// copy. The old code could remove the wrong entry and repeatedly return the
-	// first proxy after the three-second window elapsed.
-	recent := make([]*proxyEntry, 0, len(c.domains.dl[domain]))
-	for _, entry := range c.domains.dl[domain] {
-		if now-entry.getN() < 3 {
-			candidate[entry.p.IP] = struct{}{}
-			recent = append(recent, entry)
-		}
+	now := time.Now()
+	// Keep the per-target IP window independent of each endpoint's global cap.
+	recent := slices.DeleteFunc(c.domains.dl[domain], func(e targetUse) bool { return now.Sub(e.started) >= endpointWindow })
+	for _, use := range recent {
+		candidate[use.ip] = struct{}{}
 	}
-	c.domains.dl[domain] = recent
+	if len(recent) > 0 {
+		c.domains.dl[domain] = recent
+	} else {
+		delete(c.domains.dl, domain)
+	}
 
 	failedForTarget := c.domains.targetFailures[domain]
 	for proxyURI, expiresAt := range failedForTarget {
-		if !time.Now().Before(expiresAt) {
+		if !now.Before(expiresAt) {
 			delete(failedForTarget, proxyURI)
 		}
 	}
@@ -297,47 +315,35 @@ func (c *MemCache) PickProxy(req *http.Request) (string, error) {
 		delete(c.domains.targetFailures, domain)
 	}
 
-	// Prefer endpoints without a recent dial failure, then the least-used
-	// entry. Keep suspect exits as fallbacks and never rank their sources.
-	var preferred, fallback *proxyEntry
-	cutoff := time.Now().Add(-10 * time.Minute)
-	for _, entry := range c.proxies.pl {
-		if entry.quarantining {
-			continue
-		}
-		if _, has := candidate[entry.p.IP]; has {
-			continue
-		}
-		if len(failedForTarget) > 0 {
-			if _, failed := failedForTarget[entry.p.URI()]; failed {
-				continue
-			}
-		}
-		best := &preferred
-		if entry.lastDialFailure.After(cutoff) {
-			best = &fallback
-		}
-		if *best == nil || entry.getN() < (*best).getN() {
-			*best = entry
-		}
+	chosen := c.chooseExit(now, domain, candidate, failedForTarget, tried, want)
+	if err := req.Context().Err(); err != nil {
+		return routing.Lease{}, err
 	}
-	if preferred == nil {
-		preferred = fallback
+	if chosen.entry == nil {
+		return routing.Lease{}, fmt.Errorf("No free agent can be used:all(%d),domain(%s)", length, domain)
 	}
-	if preferred != nil {
-		if err := req.Context().Err(); err != nil {
-			return "", err
-		}
-		c.domains.dl[domain] = append(c.domains.dl[domain], &proxyEntry{p: preferred.p, n: now})
-		preferred.atomicAddN(1)
-		return preferred.p.URI(), nil
+	c.domains.dl[domain] = append(recent, targetUse{ip: chosen.entry.p.IP, started: now})
+	chosen.entry.atomicAddN(1)
+	if want == "" {
+		return routing.Lease{URI: chosen.uri}, nil
 	}
-	return "", fmt.Errorf("%s:all(%d),domain(%s)", "No free agent can be used:", length, domain)
+	return c.reserve(chosen, domain, now), nil
 }
 
 func (c *MemCache) MarkProxyTargetFailure(proxyURI string, target string) {
 	if proxyURI == "" || target == "" {
 		return
+	}
+	// Use pickExit's lock order. A rejected destination must not regain its
+	// old preference when the target circuit expires, or affect other hosts.
+	c.proxies.l.Lock()
+	if h := c.business.history[proxyURI]; h != nil {
+		for i, t := range h.targets {
+			if t.host == target {
+				h.targets[i] = targetSuccess{}
+				break
+			}
+		}
 	}
 	c.domains.l.Lock()
 	if c.domains.targetFailures == nil {
@@ -354,6 +360,7 @@ func (c *MemCache) MarkProxyTargetFailure(proxyURI string, target string) {
 	ttl := c.domains.failureTTL
 	failures[proxyURI] = time.Now().Add(ttl)
 	c.domains.l.Unlock()
+	c.proxies.l.Unlock()
 	fmt.Printf("[PIAB] proxy [⚠️] circuit opened for %s -> %s for %s\n", proxyURI, target, ttl)
 }
 
@@ -396,12 +403,12 @@ func (c *MemCache) UpsertProxy(p proxyinabox.Proxy) error {
 	// 避免同一 IP 的多端口代理被误删。
 	uri := p.URI()
 	for i := len(c.proxies.pl) - 1; i >= 0; i-- {
-		if c.proxies.pl[i].p.URI() == uri {
+		if c.proxies.pl[i].uri == uri {
 			delete(c.proxies.index, uri)
 			c.proxies.pl = append(c.proxies.pl[:i], c.proxies.pl[i+1:]...)
 		}
 	}
-	c.proxies.pl = append(c.proxies.pl, &proxyEntry{p: &p, n: 0})
+	c.proxies.pl = append(c.proxies.pl, &proxyEntry{p: &p, uri: uri})
 	c.proxies.index[uri] = struct{}{}
 	c.proxyRetryAfter.Delete(uri)
 	return nil
@@ -444,7 +451,7 @@ func (c *MemCache) MarkVerifySuccess(p proxyinabox.Proxy, delay int64, verifyTim
 	c.clearFailureLocked(p.IP)
 	c.proxies.l.Lock()
 	for _, e := range c.proxies.pl {
-		if e.p.URI() == uri {
+		if e.uri == uri {
 			e.p.Available = true
 			e.p.ConsecutiveFailures = 0
 			e.p.Delay = delay
@@ -469,7 +476,7 @@ func (c *MemCache) MarkVerifySuccess(p proxyinabox.Proxy, delay int64, verifyTim
 	}
 	c.proxies.l.Lock()
 	defer c.proxies.l.Unlock()
-	c.proxies.pl = append(c.proxies.pl, &proxyEntry{p: &stored})
+	c.proxies.pl = append(c.proxies.pl, &proxyEntry{p: &stored, uri: uri})
 	c.proxies.index[uri] = struct{}{}
 }
 
@@ -518,20 +525,46 @@ func (c *MemCache) MarkProxyUnavailable(proxyURI string) {
 // proxy-side transport failure, never for a target rejection or cancellation.
 // Returns true only when this call opened a new circuit.
 func (c *MemCache) RecordEndpointResult(uri string, started time.Time, success bool) bool {
+	return c.recordBusinessResult(uri, "", "", routing.Result{Started: started, Success: success})
+}
+
+func (c *MemCache) recordBusinessResult(uri, target string, tier routing.Tier, result routing.Result) bool {
+	started := result.Started
 	c.proxies.l.Lock()
+	if tier != "" {
+		v := c.business.activity[tier]
+		if result.Success {
+			v.Successes++
+		} else {
+			v.Failures++
+		}
+		c.business.activity[tier] = v
+	}
 	for _, entry := range c.proxies.pl {
-		if entry.p.URI() != uri || entry.quarantining {
+		if entry.uri != uri || entry.quarantining {
 			continue
 		}
-		if success {
-			entry.lastDialSuccess = time.Now()
+		h := c.business.endpoint(uri)
+		if started.Before(h.withdrawn) {
+			break
+		}
+		now := time.Now()
+		if result.Success {
+			h.observe(target, result, now)
+			entry.lastDialSuccess = now
 			entry.lastDialFailure = time.Time{}
-		} else if !started.IsZero() && !started.Before(entry.p.LastVerify) && !started.Before(entry.lastDialSuccess) && !started.Before(entry.lastDialFailure) {
-			if !entry.lastDialFailure.IsZero() && time.Since(entry.lastDialFailure) <= time.Hour {
+		} else if !started.IsZero() && !started.Before(h.lastSuccess) && !started.Before(h.lastFailure) {
+			h.observe(target, result, now)
+			// A routine success during this dial resets the circuit, but does
+			// not turn a failed business connection into positive evidence.
+			if started.Before(entry.p.LastVerify) {
+				break
+			}
+			if !entry.lastDialFailure.IsZero() && now.Sub(entry.lastDialFailure) <= time.Hour {
 				c.proxies.l.Unlock()
 				return c.quarantineEndpoint(uri, started)
 			}
-			entry.lastDialFailure = time.Now()
+			entry.lastDialFailure = now
 		}
 		break
 	}
@@ -549,7 +582,7 @@ func (c *MemCache) quarantineEndpoint(proxyURI string, started time.Time) bool {
 	c.proxies.l.Lock()
 	var pending *proxyEntry
 	for _, entry := range c.proxies.pl {
-		if entry.p.URI() != proxyURI || entry.p.ID == 0 {
+		if entry.uri != proxyURI || entry.p.ID == 0 {
 			continue
 		}
 		if !started.IsZero() && (entry.lastDialFailure.IsZero() || started.Before(entry.lastDialFailure) || started.Before(entry.lastDialSuccess) || started.Before(entry.p.LastVerify)) {
@@ -692,10 +725,10 @@ func (c *MemCache) CleanupStaleProxies(threshold time.Duration) {
 	}
 	c.proxies.l.Lock()
 	c.proxies.pl = slices.DeleteFunc(c.proxies.pl, func(entry *proxyEntry) bool {
-		uri := entry.p.URI()
+		uri := entry.uri
 		_, remove := stale[uri]
 		if remove {
-			delete(c.proxies.index, uri)
+			c.withdrawEndpoint(uri)
 		}
 		return remove
 	})
@@ -711,7 +744,7 @@ func (c *MemCache) removeFromCacheLocked(ip string) {
 	for i := len(c.proxies.pl) - 1; i >= 0; i-- {
 		e := c.proxies.pl[i]
 		if e.p.IP == ip {
-			delete(c.proxies.index, e.p.URI())
+			c.withdrawEndpoint(e.uri)
 			c.proxies.pl = append(c.proxies.pl[:i], c.proxies.pl[i+1:]...)
 		}
 	}
@@ -720,10 +753,17 @@ func (c *MemCache) removeFromCacheLocked(ip string) {
 // removeByURIFromCacheLocked 只删除特定 URI 的代理，调用方必须已持有 c.proxies.l 锁
 func (c *MemCache) removeByURIFromCacheLocked(uri string) {
 	for i := len(c.proxies.pl) - 1; i >= 0; i-- {
-		if c.proxies.pl[i].p.URI() == uri {
-			delete(c.proxies.index, uri)
+		if c.proxies.pl[i].uri == uri {
+			c.withdrawEndpoint(uri)
 			c.proxies.pl = append(c.proxies.pl[:i], c.proxies.pl[i+1:]...)
 		}
+	}
+}
+
+func (c *MemCache) withdrawEndpoint(uri string) {
+	delete(c.proxies.index, uri)
+	if h := c.business.history[uri]; h != nil {
+		h.withdraw(time.Now())
 	}
 }
 

@@ -32,9 +32,9 @@ func (m *MITM) Dump(w http.ResponseWriter, r *http.Request) {
 		fmt.Println("[MITM] REQUEST-DUMP", string(dump))
 	}
 	var response *http.Response
-	protocol, err := m.tryUpstreams(r, observation, func(p *url.URL) error {
+	protocol, lease, err := m.tryUpstreams(r, observation, func(p *url.URL, timing *dialTiming) error {
 		var requestErr error
-		response, requestErr = m.doRequestThroughProxy(r, p)
+		response, requestErr = m.doRequestThroughProxy(r, p, timing)
 		if requestErr != nil {
 			return requestErr
 		}
@@ -53,6 +53,7 @@ func (m *MITM) Dump(w http.ResponseWriter, r *http.Request) {
 		badGateWay(w, "Upstream request failed")
 		return
 	}
+	defer lease.Done()
 	defer response.Body.Close()
 	observation.stage = "http_body"
 	stats := GlobalUpstreamStats.Get(protocol)
@@ -122,7 +123,7 @@ func (b *attemptBody) Close() error {
 	return b.ReadCloser.Close()
 }
 
-func (m *MITM) doRequestThroughProxy(clientRequest *http.Request, p *url.URL) (*http.Response, error) {
+func (m *MITM) doRequestThroughProxy(clientRequest *http.Request, p *url.URL, timing *dialTiming) (*http.Response, error) {
 	// Transport can detach its dial context from a canceled request to reuse a
 	// connection. This single-use transport must instead stop with its attempt.
 	ctx, cancel := context.WithTimeout(clientRequest.Context(), m.upstreamRequestTimeout())
@@ -141,14 +142,16 @@ func (m *MITM) doRequestThroughProxy(clientRequest *http.Request, p *url.URL) (*
 		// A decrypted HTTPS request can require an additional upstream
 		// CONNECT. Bound that negotiation separately from response headers.
 		var proxyConn net.Conn
+		var connectStarted time.Time
 		transport.DialContext = func(_ context.Context, network, addr string) (net.Conn, error) {
-			conn, err := dialProxyTCP(ctx, network, addr, m.upstreamConnectTimeout())
+			conn, err := timing.connect(ctx, network, addr, m.upstreamConnectTimeout())
 			if err != nil {
 				return nil, err
 			}
 			context.AfterFunc(ctx, func() { conn.Close() })
 			if request.URL.Scheme == "https" {
 				proxyConn = conn
+				connectStarted = time.Now()
 				negotiatingConnect.Store(true)
 				if err := conn.SetDeadline(time.Now().Add(m.upstreamHandshakeTimeout())); err != nil {
 					conn.Close()
@@ -158,6 +161,7 @@ func (m *MITM) doRequestThroughProxy(clientRequest *http.Request, p *url.URL) (*
 			return conn, nil
 		}
 		transport.OnProxyConnectResponse = func(_ context.Context, _ *url.URL, _ *http.Request, resp *http.Response) error {
+			timing.handshake.Store(int64(time.Since(connectStarted)))
 			negotiatingConnect.Store(false)
 			if resp.StatusCode != http.StatusOK {
 				return &ProxyConnectError{StatusCode: resp.StatusCode, Status: resp.Status}
@@ -166,7 +170,7 @@ func (m *MITM) doRequestThroughProxy(clientRequest *http.Request, p *url.URL) (*
 		}
 	} else {
 		transport.DialContext = func(_ context.Context, network, addr string) (net.Conn, error) {
-			return m.dialTunnel(ctx, p, network, addr)
+			return m.dialTunnelTimed(ctx, p, network, addr, timing)
 		}
 	}
 	response, err := transport.RoundTrip(request)

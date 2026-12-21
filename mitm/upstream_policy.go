@@ -12,6 +12,8 @@ import (
 	"net/url"
 	"syscall"
 	"time"
+
+	"github.com/naiba/proxyinabox/routing"
 )
 
 var (
@@ -151,8 +153,8 @@ func reportWithinBudget(ctx context.Context, fn func() bool) (bool, error) {
 }
 
 type scheduledExit struct {
-	uri string
-	err error
+	lease routing.Lease
+	err   error
 }
 
 // Only one selection may be pending per request. It owns tried until it
@@ -160,7 +162,9 @@ type scheduledExit struct {
 func (m *MITM) selectExit(ctx context.Context, r *http.Request, tried map[string]struct{}) <-chan scheduledExit {
 	snapshot := r.Clone(ctx)
 	snapshot.Body = nil
-	selected := make(chan scheduledExit, 1)
+	// Unbuffered ownership transfer: a late selection must release its slot
+	// if a faster handshake has already won or the request was canceled.
+	selected := make(chan scheduledExit)
 	go func() {
 		select {
 		case scheduleSlots <- struct{}{}:
@@ -168,35 +172,40 @@ func (m *MITM) selectExit(ctx context.Context, r *http.Request, tried map[string
 		case <-ctx.Done():
 			return
 		}
-		uri, err := m.nextProxy(snapshot, tried)
-		selected <- scheduledExit{uri, err}
+		lease, err := m.nextProxy(snapshot, tried)
+		select {
+		case selected <- scheduledExit{lease, err}:
+		case <-ctx.Done():
+			lease.Done()
+		}
 	}()
 	return selected
 }
 
-func (m *MITM) schedule(r *http.Request, o *requestObservation, tried map[string]struct{}) (string, error) {
+func (m *MITM) schedule(r *http.Request, o *requestObservation, tried map[string]struct{}) (routing.Lease, error) {
 	o.stage = "schedule"
 	if o.interrupted(r.Context()) {
-		return "", context.Cause(r.Context())
+		return routing.Lease{}, context.Cause(r.Context())
 	}
 	select {
 	case exit := <-m.selectExit(r.Context(), r, tried):
 		if o.interrupted(r.Context()) {
-			return "", context.Cause(r.Context())
+			exit.lease.Done()
+			return routing.Lease{}, context.Cause(r.Context())
 		}
 		if exit.err != nil {
 			o.failures = append(o.failures, "schedule")
 		}
-		return exit.uri, exit.err
+		return exit.lease, exit.err
 	case <-r.Context().Done():
 		o.interrupted(r.Context())
-		return "", context.Cause(r.Context())
+		return routing.Lease{}, context.Cause(r.Context())
 	}
 }
 
 // Only completed, non-canceled attempts affect the endpoint. A hedged loser
 // never reaches this path. Callbacks never mutate a finished observation.
-func (m *MITM) feedback(r *http.Request, o *requestObservation, uri string, started time.Time, attemptErr error) error {
+func (m *MITM) feedback(r *http.Request, o *requestObservation, lease routing.Lease, result routing.Result, attemptErr error) error {
 	if o.interrupted(r.Context()) {
 		return context.Cause(r.Context())
 	}
@@ -205,19 +214,25 @@ func (m *MITM) feedback(r *http.Request, o *requestObservation, uri string, star
 	if attemptErr != nil {
 		reason, endpoint = failureReason(attemptErr)
 		o.failures = append(o.failures, reason)
-	} else if m.OnEndpointResult == nil {
+	} else if lease.Report == nil && m.OnEndpointResult == nil {
 		return nil
 	}
 	target := r.Host
+	result.Success = attemptErr == nil
 	opened, err := reportWithinBudget(r.Context(), func() bool {
-		if attemptErr == nil {
-			return m.OnEndpointResult(uri, started, true)
+		if !result.Success {
+			m.reportTargetFailure(lease.URI, target)
+			if reason == "proxy_auth" && m.OnProxyFailure != nil {
+				m.OnProxyFailure(lease.URI)
+			}
+			if !endpoint {
+				return false
+			}
 		}
-		m.reportTargetFailure(uri, target)
-		if reason == "proxy_auth" && m.OnProxyFailure != nil {
-			m.OnProxyFailure(uri)
+		if lease.Report != nil {
+			return lease.Report(result)
 		}
-		return endpoint && m.OnEndpointResult != nil && m.OnEndpointResult(uri, started, false)
+		return m.OnEndpointResult != nil && m.OnEndpointResult(lease.URI, result.Started, result.Success)
 	})
 	if opened {
 		o.endpointTrips++
@@ -230,7 +245,7 @@ func (m *MITM) feedback(r *http.Request, o *requestObservation, uri string, star
 
 // tryUpstreams stops before any downstream response is committed. The caller
 // owns the winning connection/response and accounts for its final outcome.
-func (m *MITM) tryUpstreams(r *http.Request, o *requestObservation, attempt func(*url.URL) error) (string, error) {
+func (m *MITM) tryUpstreams(r *http.Request, o *requestObservation, attempt func(*url.URL, *dialTiming) error) (string, routing.Lease, error) {
 	limit := m.upstreamAttemptLimit()
 	if !o.tunnel && !isSafeToRetry(r) {
 		limit = 1
@@ -238,34 +253,37 @@ func (m *MITM) tryUpstreams(r *http.Request, o *requestObservation, attempt func
 	tried := make(map[string]struct{}, limit)
 	var last error
 	for o.attempts < limit {
-		uri, err := m.schedule(r, o, tried)
+		lease, err := m.schedule(r, o, tried)
 		if err != nil {
-			return "", errors.Join(last, err)
+			return "", routing.Lease{}, errors.Join(last, err)
 		}
 		o.attempts++
 		started := time.Now()
-		p, err := url.Parse(uri)
+		var timing dialTiming
+		p, err := url.Parse(lease.URI)
 		if err != nil || p.Hostname() == "" || !supportedProxyScheme(p.Scheme) {
 			err = errInvalidProxy
 		} else {
 			stats := GlobalUpstreamStats.Get(p.Scheme)
 			stats.TotalRequests.Add(1)
 			o.stage = "http_upstream"
-			err = attempt(p)
+			err = attempt(p, &timing)
 			if err == nil {
-				if feedbackErr := m.feedback(r, o, uri, started, nil); feedbackErr != nil {
+				if feedbackErr := m.feedback(r, o, lease, timing.result(started), nil); feedbackErr != nil {
 					stats.FailedRequests.Add(1)
-					return "", feedbackErr
+					lease.Done()
+					return "", routing.Lease{}, feedbackErr
 				}
-				return p.Scheme, nil
+				return p.Scheme, lease, nil
 			}
 			stats.FailedRequests.Add(1)
 		}
-		if feedbackErr := m.feedback(r, o, uri, started, err); feedbackErr != nil {
-			return "", feedbackErr
+		lease.Done()
+		if feedbackErr := m.feedback(r, o, lease, timing.result(started), err); feedbackErr != nil {
+			return "", routing.Lease{}, feedbackErr
 		}
 		last = err
 	}
 	o.exhausted = limit > 1
-	return "", fmt.Errorf("upstream failed after %d attempt(s): %w", o.attempts, last)
+	return "", routing.Lease{}, fmt.Errorf("upstream failed after %d attempt(s): %w", o.attempts, last)
 }

@@ -73,7 +73,7 @@ func TestForwardHTTPSRejectsUntrustedCertificate(t *testing.T) {
 	}
 	request := httptest.NewRequest(http.MethodGet, target.URL, nil)
 	m := &MITM{}
-	response, err := m.doRequestThroughProxy(request, proxyURL)
+	response, err := m.doRequestThroughProxy(request, proxyURL, &dialTiming{})
 	if response != nil {
 		response.Body.Close()
 	}

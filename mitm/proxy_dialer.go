@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/naiba/proxyinabox/routing"
 	xproxy "golang.org/x/net/proxy"
 )
 
@@ -33,6 +34,25 @@ type httpConnectDialer struct {
 	forward   xproxy.Dialer
 }
 
+// Transport may finish dialing on another goroutine after cancellation.
+// Keep clocks per attempt and snapshot them before scheduling any feedback.
+type dialTiming struct {
+	tcp, handshake atomic.Int64
+}
+
+func (t *dialTiming) result(started time.Time) routing.Result {
+	return routing.Result{Started: started, TCP: time.Duration(t.tcp.Load()), Handshake: time.Duration(t.handshake.Load())}
+}
+
+func (t *dialTiming) connect(ctx context.Context, network, addr string, timeout time.Duration) (net.Conn, error) {
+	started := time.Now()
+	conn, err := dialProxyTCP(ctx, network, addr, timeout)
+	if err == nil {
+		t.tcp.Store(max(1, int64(time.Since(started))))
+	}
+	return conn, err
+}
+
 // deadlineDialer bounds the connection to an upstream proxy and leaves a
 // deadline installed for the proxy protocol handshake. Callers clear it only
 // after CONNECT/SOCKS negotiation has completed successfully.
@@ -40,7 +60,8 @@ type deadlineDialer struct {
 	ctx                              context.Context
 	connectTimeout, handshakeTimeout time.Duration
 	stop                             func() bool
-	handshaking                      *atomic.Bool
+	timing                           *dialTiming
+	handshakeStart                   time.Time
 }
 
 func dialProxyTCP(ctx context.Context, network, addr string, timeout time.Duration) (net.Conn, error) {
@@ -53,13 +74,11 @@ func dialProxyTCP(ctx context.Context, network, addr string, timeout time.Durati
 }
 
 func (d *deadlineDialer) Dial(network, addr string) (net.Conn, error) {
-	conn, err := dialProxyTCP(d.ctx, network, addr, d.connectTimeout)
+	conn, err := d.timing.connect(d.ctx, network, addr, d.connectTimeout)
 	if err != nil {
 		return nil, err
 	}
-	if d.handshaking != nil {
-		d.handshaking.Store(true)
-	}
+	d.handshakeStart = time.Now()
 	if err := conn.SetDeadline(time.Now().Add(d.handshakeTimeout)); err != nil {
 		conn.Close()
 		return nil, err
@@ -70,11 +89,11 @@ func (d *deadlineDialer) Dial(network, addr string) (net.Conn, error) {
 }
 
 func (m *MITM) dialTunnel(ctx context.Context, p *url.URL, network, target string) (net.Conn, error) {
-	return m.dialTunnelWithPhase(ctx, p, network, target, nil)
+	return m.dialTunnelTimed(ctx, p, network, target, &dialTiming{})
 }
 
-func (m *MITM) dialTunnelWithPhase(ctx context.Context, p *url.URL, network, target string, phase *atomic.Bool) (net.Conn, error) {
-	forward := &deadlineDialer{ctx: ctx, connectTimeout: m.upstreamConnectTimeout(), handshakeTimeout: m.upstreamHandshakeTimeout(), handshaking: phase}
+func (m *MITM) dialTunnelTimed(ctx context.Context, p *url.URL, network, target string, timing *dialTiming) (net.Conn, error) {
+	forward := &deadlineDialer{ctx: ctx, connectTimeout: m.upstreamConnectTimeout(), handshakeTimeout: m.upstreamHandshakeTimeout(), timing: timing}
 	dialer, err := xproxy.FromURL(p, forward)
 	if err != nil {
 		return nil, err
@@ -83,6 +102,9 @@ func (m *MITM) dialTunnelWithPhase(ctx context.Context, p *url.URL, network, tar
 		socks.ctx = ctx
 	}
 	conn, err := dialer.Dial(network, target)
+	if !forward.handshakeStart.IsZero() {
+		timing.handshake.Store(int64(time.Since(forward.handshakeStart)))
+	}
 	if forward.stop != nil {
 		forward.stop()
 	}

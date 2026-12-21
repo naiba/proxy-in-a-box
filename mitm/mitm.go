@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/naiba/proxyinabox/routing"
 	"github.com/patrickmn/go-cache"
 )
 
@@ -44,6 +45,8 @@ type MITM struct {
 	TLSConf     *TLSConfig
 	Print       bool //打印请求详情
 
+	// ReserveExit supersedes Scheduler when the pool supports live load tracking.
+	ReserveExit    func(*http.Request, map[string]struct{}) (routing.Lease, error)
 	Scheduler      func(req *http.Request) (proxy string, err error) //代理调度 func
 	Filter         func(req *http.Request) error                     //请求鉴权、清洗、限流
 	OnProxyFailure func(proxyURI string)                             //上游代理不可用时的回调（如 407 需要认证）
@@ -162,27 +165,35 @@ func (m *MITM) upstreamRequestTimeout() time.Duration {
 	return positiveDuration(m.UpstreamRequestTimeout, defaultUpstreamRequestTimeout)
 }
 
-func (m *MITM) nextProxy(r *http.Request, tried map[string]struct{}) (string, error) {
-	if m.Scheduler == nil {
-		return "", errors.New("proxy scheduler is not configured")
+func (m *MITM) nextProxy(r *http.Request, tried map[string]struct{}) (routing.Lease, error) {
+	if m.Scheduler == nil && m.ReserveExit == nil {
+		return routing.Lease{}, errors.New("proxy scheduler is not configured")
 	}
 	var lastDuplicate string
 	for range m.upstreamAttemptLimit() * 2 {
 		if err := r.Context().Err(); err != nil {
-			return "", err
+			return routing.Lease{}, err
 		}
-		proxyURI, err := m.Scheduler(r)
+		var exit routing.Lease
+		var err error
+		if m.ReserveExit != nil {
+			exit, err = m.ReserveExit(r, tried)
+		} else {
+			exit.URI, err = m.Scheduler(r)
+		}
 		if err != nil {
-			return "", err
+			exit.Done()
+			return routing.Lease{}, err
 		}
-		if _, exists := tried[proxyURI]; exists {
-			lastDuplicate = proxyURI
+		if _, exists := tried[exit.URI]; exists {
+			exit.Done()
+			lastDuplicate = exit.URI
 			continue
 		}
-		tried[proxyURI] = struct{}{}
-		return proxyURI, nil
+		tried[exit.URI] = struct{}{}
+		return exit, nil
 	}
-	return "", fmt.Errorf("proxy scheduler repeatedly selected an already attempted proxy %q", lastDuplicate)
+	return routing.Lease{}, fmt.Errorf("proxy scheduler repeatedly selected an already attempted proxy %q", lastDuplicate)
 }
 
 func (m *MITM) reportTargetFailure(proxyURI string, target string) {
