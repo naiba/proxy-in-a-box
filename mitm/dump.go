@@ -40,15 +40,21 @@ func (m *MITM) Dump(w http.ResponseWriter, r *http.Request) {
 		}
 		if response.StatusCode == http.StatusProxyAuthRequired {
 			response.Body.Close()
-			return &ProxyConnectError{StatusCode: response.StatusCode, Status: response.Status}
+			authErr := &ProxyConnectError{StatusCode: response.StatusCode, Status: response.Status}
+			response = nil
+			return authErr
 		}
 		return nil
 	})
 	if err != nil {
+		if response != nil {
+			response.Body.Close()
+		}
 		badGateWay(w, "Upstream request failed")
 		return
 	}
 	defer response.Body.Close()
+	observation.stage = "http_body"
 	stats := GlobalUpstreamStats.Get(protocol)
 	if m.Print {
 		dump, _ := httputil.DumpResponse(response, false)
@@ -74,6 +80,7 @@ func (m *MITM) Dump(w http.ResponseWriter, r *http.Request) {
 		badGateWay(w, "Upstream response incomplete")
 		return
 	}
+	observation.stage = "client_write"
 	if controller.SetWriteDeadline(deadline) == nil {
 		defer controller.SetWriteDeadline(time.Time{})
 	}

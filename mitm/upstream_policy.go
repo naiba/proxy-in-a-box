@@ -36,7 +36,7 @@ func (m *MITM) upstreamTotalTimeout() time.Duration {
 
 func (m *MITM) beginRequest(r *http.Request, tunnel bool) (*http.Request, *requestObservation, func()) {
 	GlobalRequestStats.TotalRequests.Add(1)
-	o := &requestObservation{started: time.Now(), tunnel: tunnel}
+	o := &requestObservation{started: time.Now(), tunnel: tunnel, stage: "schedule"}
 	ctx, cancel := context.WithTimeoutCause(r.Context(), m.upstreamTotalTimeout(), errTotalBudget)
 	return r.WithContext(ctx), o, func() {
 		defer cancel()
@@ -44,9 +44,7 @@ func (m *MITM) beginRequest(r *http.Request, tunnel bool) (*http.Request, *reque
 			GlobalRequestStats.SuccessRequests.Add(1)
 		} else {
 			GlobalRequestStats.FailedRequests.Add(1)
-			if errors.Is(context.Cause(ctx), errTotalBudget) {
-				o.budgetExpired = true
-			}
+			o.interrupted(ctx)
 		}
 		m.metrics.record(*o, time.Now())
 	}
@@ -105,6 +103,9 @@ func failureReason(err error) (string, bool) {
 }
 
 func (o *requestObservation) interrupted(ctx context.Context) bool {
+	if o.budgetExpired || o.cancelStage != "" {
+		return true
+	}
 	if ctx.Err() == nil {
 		return false
 	}
@@ -112,9 +113,119 @@ func (o *requestObservation) interrupted(ctx context.Context) bool {
 		o.budgetExpired = true
 		o.failures = append(o.failures, "total_timeout")
 	} else {
+		o.cancelStage = o.stage
+		if o.cancelStage == "" {
+			o.cancelStage = "unknown"
+		}
+		o.cancelAfter = time.Since(o.started)
 		o.failures = append(o.failures, "client_canceled")
 	}
 	return true
+}
+
+// Callback implementations may be waiting on a mutex or SQLite. Bound both
+// the caller's wait and the number of callbacks that can outlive a request.
+// Keep scheduling independent of stalled database writes.
+var scheduleSlots = make(chan struct{}, 128)
+var feedbackSlots = make(chan struct{}, 128)
+
+func reportWithinBudget(ctx context.Context, fn func() bool) (bool, error) {
+	select {
+	case feedbackSlots <- struct{}{}:
+	case <-ctx.Done():
+		return false, context.Cause(ctx)
+	}
+	result := make(chan bool, 1)
+	go func() {
+		defer func() { <-feedbackSlots }()
+		if ctx.Err() == nil {
+			result <- fn()
+		}
+	}()
+	select {
+	case value := <-result:
+		return value, context.Cause(ctx)
+	case <-ctx.Done():
+		return false, context.Cause(ctx)
+	}
+}
+
+type scheduledExit struct {
+	uri string
+	err error
+}
+
+// Only one selection may be pending per request. It owns tried until it
+// returns. A speculative selection cannot block delivery of an earlier dial.
+func (m *MITM) selectExit(ctx context.Context, r *http.Request, tried map[string]struct{}) <-chan scheduledExit {
+	snapshot := r.Clone(ctx)
+	snapshot.Body = nil
+	selected := make(chan scheduledExit, 1)
+	go func() {
+		select {
+		case scheduleSlots <- struct{}{}:
+			defer func() { <-scheduleSlots }()
+		case <-ctx.Done():
+			return
+		}
+		uri, err := m.nextProxy(snapshot, tried)
+		selected <- scheduledExit{uri, err}
+	}()
+	return selected
+}
+
+func (m *MITM) schedule(r *http.Request, o *requestObservation, tried map[string]struct{}) (string, error) {
+	o.stage = "schedule"
+	if o.interrupted(r.Context()) {
+		return "", context.Cause(r.Context())
+	}
+	select {
+	case exit := <-m.selectExit(r.Context(), r, tried):
+		if o.interrupted(r.Context()) {
+			return "", context.Cause(r.Context())
+		}
+		if exit.err != nil {
+			o.failures = append(o.failures, "schedule")
+		}
+		return exit.uri, exit.err
+	case <-r.Context().Done():
+		o.interrupted(r.Context())
+		return "", context.Cause(r.Context())
+	}
+}
+
+// Only completed, non-canceled attempts affect the endpoint. A hedged loser
+// never reaches this path. Callbacks never mutate a finished observation.
+func (m *MITM) feedback(r *http.Request, o *requestObservation, uri string, started time.Time, attemptErr error) error {
+	if o.interrupted(r.Context()) {
+		return context.Cause(r.Context())
+	}
+	o.stage = "feedback"
+	reason, endpoint := "", false
+	if attemptErr != nil {
+		reason, endpoint = failureReason(attemptErr)
+		o.failures = append(o.failures, reason)
+	} else if m.OnEndpointResult == nil {
+		return nil
+	}
+	target := r.Host
+	opened, err := reportWithinBudget(r.Context(), func() bool {
+		if attemptErr == nil {
+			return m.OnEndpointResult(uri, started, true)
+		}
+		m.reportTargetFailure(uri, target)
+		if reason == "proxy_auth" && m.OnProxyFailure != nil {
+			m.OnProxyFailure(uri)
+		}
+		return endpoint && m.OnEndpointResult != nil && m.OnEndpointResult(uri, started, false)
+	})
+	if opened {
+		o.endpointTrips++
+	}
+	if o.interrupted(r.Context()) {
+		return context.Cause(r.Context())
+	}
+	return err
 }
 
 // tryUpstreams stops before any downstream response is committed. The caller
@@ -127,15 +238,8 @@ func (m *MITM) tryUpstreams(r *http.Request, o *requestObservation, attempt func
 	tried := make(map[string]struct{}, limit)
 	var last error
 	for o.attempts < limit {
-		if o.interrupted(r.Context()) {
-			return "", context.Cause(r.Context())
-		}
-		uri, err := m.nextProxy(r, tried)
-		if o.interrupted(r.Context()) {
-			return "", context.Cause(r.Context())
-		}
+		uri, err := m.schedule(r, o, tried)
 		if err != nil {
-			o.failures = append(o.failures, "schedule")
 			return "", errors.Join(last, err)
 		}
 		o.attempts++
@@ -146,27 +250,20 @@ func (m *MITM) tryUpstreams(r *http.Request, o *requestObservation, attempt func
 		} else {
 			stats := GlobalUpstreamStats.Get(p.Scheme)
 			stats.TotalRequests.Add(1)
+			o.stage = "http_upstream"
 			err = attempt(p)
 			if err == nil {
-				if m.OnEndpointResult != nil {
-					m.OnEndpointResult(uri, started, true)
+				if feedbackErr := m.feedback(r, o, uri, started, nil); feedbackErr != nil {
+					stats.FailedRequests.Add(1)
+					return "", feedbackErr
 				}
 				return p.Scheme, nil
 			}
 			stats.FailedRequests.Add(1)
 		}
-		if o.interrupted(r.Context()) {
-			return "", context.Cause(r.Context())
+		if feedbackErr := m.feedback(r, o, uri, started, err); feedbackErr != nil {
+			return "", feedbackErr
 		}
-		reason, endpoint := failureReason(err)
-		o.failures = append(o.failures, reason)
-		if reason == "proxy_auth" && m.OnProxyFailure != nil {
-			m.OnProxyFailure(uri)
-		}
-		if endpoint && m.OnEndpointResult != nil && m.OnEndpointResult(uri, started, false) {
-			o.endpointTrips++
-		}
-		m.reportTargetFailure(uri, r.Host)
 		last = err
 	}
 	o.exhausted = limit > 1

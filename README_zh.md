@@ -112,7 +112,8 @@ enable_mitm: false
 # 上游代理容错（均可省略，以下为默认值）
 upstream:
   max_attempts: 5              # 无请求体的 GET/HEAD/OPTIONS/TRACE 及 CONNECT 建连，最多 10 个不同出口
-  connect_timeout: 3s          # 连接上游代理的超时
+  connect_timeout: 2s          # 连接上游代理的 TCP 超时
+  hedge_delay: 600ms           # 仅用于 CONNECT；负值关闭，零值使用默认延迟
   handshake_timeout: 7s        # CONNECT/SOCKS/TLS 握手超时
   response_header_timeout: 12s # 等待响应头超时
   request_timeout: 20s         # 单次 HTTP 上游请求超时
@@ -151,6 +152,12 @@ moli:
 上游最多尝试 5 个不同出口。只有无请求体的安全方法和未建立的 CONNECT 隧道可重试。普通 HTTP 响应（包括 403、429 和 5xx）原样转发，不因状态码重放请求。代理要求认证（407）时隔离该端点；CONNECT 目标拒绝仅熔断对应代理与目标组合。
 
 同一协议、IP 和端口在一小时内连续两次独立连接或握手失败后暂停调度；重叠请求合并计数，成功建连或复检通过会清零。冷却一分钟后由下一轮例行复检处理，成功才恢复。不会因业务连接失败封锁整个 IP。客户端取消和总预算耗尽不惩罚代理。
+
+CONNECT 建连超过 `hedge_delay` 后可启动第二个出口，同时最多两个，两者都计入 `max_attempts`。只有胜出的隧道传输客户端数据，取消的竞争连接会关闭且不记失败。普通 HTTP 不并行转发。近期连接或握手失败的端点在 10 分钟内仅作备选，成功后提前恢复优先级，不影响来源调度。
+
+`hedged_dials` 为并行启动次数，`hedge_wins` 为其中成功建立客户端隧道的次数。成功按胜出连接的启动序号归类。客户端取消按阶段（`canceled_by_stage`）、已启动尝试数（数组下标从 0 开始）及耗时（`canceled_after_buckets`：≤1 秒、1～3 秒、3～5 秒、5～10 秒、>10 秒，分界值归入较短区间）统计。
+
+SQLite 使用 WAL，数据目录需位于可写的本地存储。直接复制运行中的 `.db` 文件可能遗漏已提交的数据。`/api/stats` 的 `database` 字段提供启动以来的慢查询（≥200 毫秒）、读写错误、其中的锁冲突次数，以及连接池和写入等待时间。
 
 `/api/stats` 的 `request_stats.diagnostics` 提供启动以来的 `all` 和最近 60 个自然分钟的 `recent_60m`。成功指完成 HTTP 转发或建立 CONNECT 隧道，不代表目标返回 2xx。`success_by_attempt` 第一项为首次尝试成功数。`failure_reasons` 包括重试挽回的错误；`retries_exhausted` 和 `budget_expired` 按请求计数。P50/P95/P99 为毫秒级直方图近似上界，含失败和重试，不计隧道存活时间。
 

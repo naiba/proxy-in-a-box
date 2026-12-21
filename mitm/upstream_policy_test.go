@@ -26,7 +26,7 @@ func TestRetryPolicyDefaultsAndBounds(t *testing.T) {
 		if maxAttempts > 10 {
 			want = 10
 		}
-		if got.MaxAttempts != want || got.ConnectTimeout != 3000 || got.TotalTimeout != 20000 || got.All.Completed != 0 || got.Recent.SuccessRate != 0 || got.Recent.P99 != 0 {
+		if got.MaxAttempts != want || got.ConnectTimeout != 2000 || got.HedgeDelay != 600 || got.TotalTimeout != 20000 || got.All.Completed != 0 || got.Recent.SuccessRate != 0 || got.Recent.P99 != 0 {
 			t.Fatalf("configuration %d: %+v", maxAttempts, got)
 		}
 	}

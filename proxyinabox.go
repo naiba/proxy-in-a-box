@@ -2,6 +2,7 @@ package proxyinabox
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"time"
@@ -42,6 +43,7 @@ type Conf struct {
 		RequestTimeout        time.Duration `mapstructure:"request_timeout"`
 		TargetFailureTTL      time.Duration `mapstructure:"target_failure_ttl"`
 		TotalTimeout          time.Duration `mapstructure:"total_timeout"`
+		HedgeDelay            time.Duration `mapstructure:"hedge_delay"`
 	} `mapstructure:"upstream"`
 	// Verification controls candidate and recurring health checks. Zero values use the
 	// conservative defaults defined by the crawler and service packages.
@@ -83,14 +85,29 @@ func Init(configFilePath string) {
 }
 
 func initDB() {
-	var err error
-	// The default GORM logger logs every missing record with query values; see newDatabaseLogger.
-	DB, err = gorm.Open(sqlite.Open(filepath.Join(DataDir, "proxyinabox.db")), &gorm.Config{Logger: newDatabaseLogger(os.Stdout, Config.Debug)})
+	path, err := filepath.Abs(filepath.Join(DataDir, "proxyinabox.db"))
 	if err != nil {
 		panic(err)
 	}
-	if Config.Debug {
-		DB = DB.Debug()
+	// WAL is persistent. Set it once, not on every reader checkout. Connection-
+	// local pragmas belong in the DSN so the whole pool gets the same settings.
+	dsn := url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: "_pragma=busy_timeout(1500)&_pragma=synchronous(NORMAL)"}
+	DB, err = gorm.Open(sqlite.Open(dsn.String()), &gorm.Config{Logger: newDatabaseLogger(os.Stdout, Config.Debug)})
+	if err != nil {
+		panic(err)
+	}
+	pool, err := DB.DB()
+	if err != nil {
+		panic(err)
+	}
+	pool.SetMaxOpenConns(8)
+	pool.SetMaxIdleConns(4)
+	var mode string
+	if err := DB.Raw("PRAGMA journal_mode=WAL").Scan(&mode).Error; err != nil {
+		panic(fmt.Errorf("enable SQLite WAL: %w", err))
+	}
+	if mode != "wal" {
+		panic(fmt.Errorf("expected SQLite WAL, got %q", mode))
 	}
 	if err := migrateDB(DB); err != nil {
 		panic(fmt.Errorf("migrate database: %w", err))

@@ -18,7 +18,7 @@ func proxyVerifyInterval() time.Duration {
 	return defaultProxyVerifyInterval
 }
 
-// ProxyService mysql proxy service
+// ProxyService reads persisted verification state.
 type ProxyService struct {
 	DB *gorm.DB
 }
@@ -81,9 +81,9 @@ func (ps *ProxyService) IsUnVerified(p proxyinabox.Proxy) (bool, error) {
 			"(available = ? AND last_verify < ?) OR (available = ? AND next_verify_at <= ?)",
 			true, now.Add(-proxyVerifyInterval()), false, now,
 		).
-		Where("ip NOT IN (?)",
-			ps.DB.Table("blocked_ips").Select("ip").Where("locked_until > ?", now),
-		).
+		// A single-row refresh should probe the IP primary key, not build a
+		// temporary set of every locked address for each verification job.
+		Where("NOT EXISTS (SELECT 1 FROM blocked_ips WHERE blocked_ips.ip = proxies.ip AND locked_until > ?)", now).
 		Count(&count).Error
 	return count > 0, err
 }

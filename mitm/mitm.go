@@ -9,7 +9,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
@@ -21,7 +20,7 @@ const (
 	basename                             = "NBMITM"
 	defaultMaxUpstreamAttempts           = 5
 	maxConfiguredUpstreamAttempts        = 10
-	defaultUpstreamConnectTimeout        = 3 * time.Second
+	defaultUpstreamConnectTimeout        = 2 * time.Second
 	defaultUpstreamHandshakeTimeout      = 7 * time.Second
 	defaultUpstreamResponseHeaderTimeout = 12 * time.Second
 	defaultUpstreamRequestTimeout        = 20 * time.Second
@@ -60,6 +59,7 @@ type MITM struct {
 	UpstreamResponseHeaderTimeout time.Duration
 	UpstreamRequestTimeout        time.Duration
 	UpstreamTotalTimeout          time.Duration
+	UpstreamHedgeDelay            time.Duration
 
 	cache       *cache.Cache
 	pk          *rsa.PrivateKey
@@ -283,17 +283,19 @@ func (m *MITM) tunnelHTTPS(w http.ResponseWriter, r *http.Request) {
 	if _, _, err := net.SplitHostPort(targetAddr); err != nil {
 		targetAddr = net.JoinHostPort(strings.Trim(targetAddr, "[]"), "443")
 	}
-	var remoteConn net.Conn
-	upstreamProto, err := m.tryUpstreams(r, observation, func(p *url.URL) error {
-		var dialErr error
-		remoteConn, dialErr = m.dialTunnel(r.Context(), p, "tcp", targetAddr)
-		return dialErr
-	})
+	remoteConn, upstreamProto, err := m.connectTunnel(r, observation, targetAddr)
 	if err != nil {
 		badGateWay(w, "Failed to establish upstream tunnel")
 		return
 	}
 	upstreamStats := GlobalUpstreamStats.Get(upstreamProto)
+	observation.stage = "client_write"
+	if observation.interrupted(r.Context()) {
+		remoteConn.Close()
+		upstreamStats.FailedRequests.Add(1)
+		badGateWay(w, "Tunnel setup canceled")
+		return
+	}
 	clientConn, buffered, err := http.NewResponseController(w).Hijack()
 	if err != nil {
 		remoteConn.Close()

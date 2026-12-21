@@ -15,24 +15,33 @@ type requestObservation struct {
 	endpointTrips                             int
 	failures                                  []string
 	status                                    int
+	winningAttempt, hedges                    int
+	hedgeWon                                  bool
+	stage, cancelStage                        string
+	cancelAfter                               time.Duration
 }
 
 type RequestOutcomes struct {
-	Completed        uint64                                `json:"completed"`
-	Succeeded        uint64                                `json:"succeeded"`
-	SuccessRate      float64                               `json:"success_rate"`
-	Tunnels          uint64                                `json:"tunnels_established"`
-	HTTPResponses    uint64                                `json:"http_responses"`
-	HTTP4xx          uint64                                `json:"http_4xx"`
-	HTTP5xx          uint64                                `json:"http_5xx"`
-	SuccessByAttempt [maxConfiguredUpstreamAttempts]uint64 `json:"success_by_attempt"`
-	Failures         map[string]uint64                     `json:"failure_reasons"`
-	Exhausted        uint64                                `json:"retries_exhausted"`
-	BudgetExpired    uint64                                `json:"budget_expired"`
-	EndpointTrips    uint64                                `json:"endpoint_circuits_opened"`
-	P50              int64                                 `json:"p50_ms"`
-	P95              int64                                 `json:"p95_ms"`
-	P99              int64                                 `json:"p99_ms"`
+	Completed          uint64                                    `json:"completed"`
+	Succeeded          uint64                                    `json:"succeeded"`
+	SuccessRate        float64                                   `json:"success_rate"`
+	Tunnels            uint64                                    `json:"tunnels_established"`
+	HTTPResponses      uint64                                    `json:"http_responses"`
+	HTTP4xx            uint64                                    `json:"http_4xx"`
+	HTTP5xx            uint64                                    `json:"http_5xx"`
+	SuccessByAttempt   [maxConfiguredUpstreamAttempts]uint64     `json:"success_by_attempt"`
+	Failures           map[string]uint64                         `json:"failure_reasons"`
+	Hedges             uint64                                    `json:"hedged_dials"`
+	HedgeWins          uint64                                    `json:"hedge_wins"`
+	CanceledByStage    map[string]uint64                         `json:"canceled_by_stage"`
+	CanceledByAttempts [maxConfiguredUpstreamAttempts + 1]uint64 `json:"canceled_by_attempts_started"`
+	CanceledAfter      [5]uint64                                 `json:"canceled_after_buckets"`
+	Exhausted          uint64                                    `json:"retries_exhausted"`
+	BudgetExpired      uint64                                    `json:"budget_expired"`
+	EndpointTrips      uint64                                    `json:"endpoint_circuits_opened"`
+	P50                int64                                     `json:"p50_ms"`
+	P95                int64                                     `json:"p95_ms"`
+	P99                int64                                     `json:"p99_ms"`
 }
 
 type outcomeBucket struct {
@@ -54,6 +63,7 @@ type RequestDiagnostics struct {
 	MaxAttempts    int             `json:"max_attempts"`
 	ConnectTimeout int64           `json:"connect_timeout_ms"`
 	TotalTimeout   int64           `json:"total_timeout_ms"`
+	HedgeDelay     int64           `json:"hedge_delay_ms"`
 }
 
 func (m *requestMetrics) record(o requestObservation, now time.Time) {
@@ -70,10 +80,32 @@ func (m *requestMetrics) record(o requestObservation, now time.Time) {
 		b.latency[index]++
 		c := &b.counts
 		c.Completed++
+		c.Hedges += uint64(o.hedges)
+		if o.cancelStage != "" {
+			if c.CanceledByStage == nil {
+				c.CanceledByStage = make(map[string]uint64)
+			}
+			c.CanceledByStage[o.cancelStage]++
+			c.CanceledByAttempts[o.attempts]++
+			bucket := 0
+			for _, limit := range []time.Duration{time.Second, 3 * time.Second, 5 * time.Second, 10 * time.Second} {
+				if o.cancelAfter > limit {
+					bucket++
+				}
+			}
+			c.CanceledAfter[bucket]++
+		}
 		if o.success {
 			c.Succeeded++
-			if o.attempts > 0 {
-				c.SuccessByAttempt[o.attempts-1]++
+			if o.hedgeWon {
+				c.HedgeWins++
+			}
+			winner := o.winningAttempt
+			if winner == 0 {
+				winner = o.attempts
+			}
+			if winner > 0 {
+				c.SuccessByAttempt[winner-1]++
 			}
 			if o.tunnel {
 				c.Tunnels++
@@ -106,6 +138,20 @@ func (m *requestMetrics) record(o requestObservation, now time.Time) {
 func (b *outcomeBucket) merge(src *outcomeBucket) {
 	c, other := &b.counts, &src.counts
 	c.Completed += other.Completed
+	c.Hedges += other.Hedges
+	c.HedgeWins += other.HedgeWins
+	if c.CanceledByStage == nil {
+		c.CanceledByStage = make(map[string]uint64)
+	}
+	for key, n := range other.CanceledByStage {
+		c.CanceledByStage[key] += n
+	}
+	for i, n := range other.CanceledByAttempts {
+		c.CanceledByAttempts[i] += n
+	}
+	for i, n := range other.CanceledAfter {
+		c.CanceledAfter[i] += n
+	}
 	c.Succeeded += other.Succeeded
 	c.Tunnels += other.Tunnels
 	c.HTTPResponses += other.HTTPResponses
@@ -132,6 +178,7 @@ func (b *outcomeBucket) snapshot() RequestOutcomes {
 	c := b.counts
 	if c.Completed == 0 {
 		c.Failures = map[string]uint64{}
+		c.CanceledByStage = map[string]uint64{}
 		return c
 	}
 	c.SuccessRate = float64(c.Succeeded) / float64(c.Completed)
@@ -164,5 +211,9 @@ func (m *MITM) RequestDiagnostics(now time.Time) RequestDiagnostics {
 		}
 	}
 	metrics.mu.Unlock()
-	return RequestDiagnostics{All: all.snapshot(), Recent: recent.snapshot(), MaxAttempts: m.upstreamAttemptLimit(), ConnectTimeout: m.upstreamConnectTimeout().Milliseconds(), TotalTimeout: m.upstreamTotalTimeout().Milliseconds()}
+	return RequestDiagnostics{
+		All: all.snapshot(), Recent: recent.snapshot(), MaxAttempts: m.upstreamAttemptLimit(),
+		ConnectTimeout: m.upstreamConnectTimeout().Milliseconds(), TotalTimeout: m.upstreamTotalTimeout().Milliseconds(),
+		HedgeDelay: m.hedgeDelay().Milliseconds(),
+	}
 }

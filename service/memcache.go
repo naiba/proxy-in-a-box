@@ -1,15 +1,17 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"net/http"
-	"sort"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/naiba/proxyinabox"
+	"gorm.io/gorm"
 )
 
 const (
@@ -43,6 +45,7 @@ type proxyEntry struct {
 	// Guarded by proxies.l; scoped to this exact protocol/IP/port.
 	lastDialFailure time.Time
 	lastDialSuccess time.Time
+	quarantining    bool
 }
 
 // atomicAddN 原子增加 n 字段，防止并发竞态
@@ -55,11 +58,29 @@ func (e *proxyEntry) getN() int64 {
 	return atomic.LoadInt64(&e.n)
 }
 
-type sortableProxyList []*proxyEntry
+// SQLite has one writer. Serialize lifecycle changes, but never hold the
+// scheduling lock across SQL or while waiting to enter the writer section.
+type lifecycleWriter struct {
+	sync.Mutex
+	waits, waitNS atomic.Int64
+}
 
-func (p sortableProxyList) Len() int           { return len(p) }
-func (p sortableProxyList) Swap(i, j int)      { p[i], p[j] = p[j], p[i] }
-func (p sortableProxyList) Less(i, j int) bool { return p[i].n < p[j].n }
+func (w *lifecycleWriter) Lock() {
+	if w.TryLock() {
+		return
+	}
+	start := time.Now()
+	w.waits.Add(1)
+	w.Mutex.Lock()
+	w.waitNS.Add(int64(time.Since(start)))
+}
+
+func (c *MemCache) DatabaseStats() map[string]int64 {
+	stats := proxyinabox.DatabaseStats()
+	stats["writer_waits"] = c.failureMu.waits.Load()
+	stats["writer_wait_ms"] = c.failureMu.waitNS.Load() / int64(time.Millisecond)
+	return stats
+}
 
 type proxyList struct {
 	l             sync.Mutex
@@ -80,7 +101,7 @@ type MemCache struct {
 	domains         *domainScheduling
 	lockedIPs       sync.Map
 	proxyRetryAfter sync.Map
-	failureMu       sync.Mutex
+	failureMu       lifecycleWriter
 }
 
 func NewMemCache() *MemCache {
@@ -116,13 +137,6 @@ func (c *MemCache) load() {
 	if err != nil {
 		panic(err)
 	}
-	c.proxies.l.Lock()
-	defer c.proxies.l.Unlock()
-	for i := 0; i < len(ps); i++ {
-		c.proxies.pl = append(c.proxies.pl, &proxyEntry{p: &ps[i]})
-		c.proxies.index[ps[i].URI()] = struct{}{}
-	}
-
 	var delayed []proxyinabox.Proxy
 	if err := proxyinabox.DB.Select("ip", "port", "protocol", "next_verify_at").
 		Where("available = ? AND next_verify_at > ?", false, now).
@@ -132,6 +146,12 @@ func (c *MemCache) load() {
 	for i := range delayed {
 		c.proxyRetryAfter.Store(delayed[i].URI(), delayed[i].NextVerifyAt)
 	}
+	c.proxies.l.Lock()
+	for i := range ps {
+		c.proxies.pl = append(c.proxies.pl, &proxyEntry{p: &ps[i]})
+		c.proxies.index[ps[i].URI()] = struct{}{}
+	}
+	c.proxies.l.Unlock()
 	fmt.Println("[PIAB]", "cache", "[✅]", "load", len(ps), "items!")
 }
 
@@ -143,20 +163,9 @@ func (c *MemCache) gc(dur time.Duration) {
 			nowTime := time.Now()
 			now := nowTime.Unix()
 			c.domains.l.Lock()
-			// BUG-FIX: 使用倒序遍历删除切片元素，避免索引错位导致某些记录未清理
 			for k, v := range c.domains.dl {
-				toDelete := make([]int, 0)
-				for i, v1 := range v {
-					if now-v1.n > 3 {
-						toDelete = append(toDelete, i)
-					}
-				}
-				// 倒序删除，避免索引问题
-				for i := len(toDelete) - 1; i >= 0; i-- {
-					idx := toDelete[i]
-					c.domains.dl[k] = append(v[:idx], v[idx+1:]...)
-					num++
-				}
+				c.domains.dl[k] = slices.DeleteFunc(v, func(e *proxyEntry) bool { return now-e.getN() >= 3 })
+				num += len(v) - len(c.domains.dl[k])
 				if len(c.domains.dl[k]) == 0 {
 					delete(c.domains.dl, k)
 					num++
@@ -187,21 +196,30 @@ func (c *MemCache) RandomProxy() (string, bool) {
 	if len(c.proxies.pl) == 0 {
 		return "", false
 	}
-	return c.proxies.pl[rand.IntN(len(c.proxies.pl))].p.URI(), true
+	start := rand.IntN(len(c.proxies.pl))
+	for offset := range len(c.proxies.pl) {
+		e := c.proxies.pl[(start+offset)%len(c.proxies.pl)]
+		if !e.quarantining {
+			return e.p.URI(), true
+		}
+	}
+	return "", false
 }
 
 func (c *MemCache) GetProxy() (string, bool) {
 	c.proxies.l.Lock()
 	defer c.proxies.l.Unlock()
-	if len(c.proxies.pl) == 0 {
-		return "", false
+	for range len(c.proxies.pl) {
+		if c.proxies.getProxyIndex >= len(c.proxies.pl) {
+			c.proxies.getProxyIndex = 0
+		}
+		e := c.proxies.pl[c.proxies.getProxyIndex]
+		c.proxies.getProxyIndex++
+		if !e.quarantining {
+			return e.p.URI(), true
+		}
 	}
-	if c.proxies.getProxyIndex >= len(c.proxies.pl) {
-		c.proxies.getProxyIndex = 0
-	}
-	p := c.proxies.pl[c.proxies.getProxyIndex].p.URI()
-	c.proxies.getProxyIndex++
-	return p, true
+	return "", false
 }
 
 func (c *MemCache) ProxyLength() int {
@@ -225,7 +243,7 @@ func (c *MemCache) IsProxyValidationDue(proxyURI string) bool {
 	if time.Now().Before(retryAt.(time.Time)) {
 		return false
 	}
-	c.proxyRetryAfter.Delete(proxyURI)
+	c.proxyRetryAfter.CompareAndDelete(proxyURI, retryAt)
 	return true
 }
 
@@ -251,10 +269,9 @@ func (c *MemCache) PickProxy(req *http.Request) (string, error) {
 	}
 
 	candidate := make(map[string]struct{})
-	// BUG-FIX: 使用副本排序，不修改原数组，避免破坏 GetProxy 的轮询顺序
-	sortedList := make(sortableProxyList, len(c.proxies.pl))
-	copy(sortedList, c.proxies.pl)
-	sort.Stable(sortedList)
+	if err := req.Context().Err(); err != nil {
+		return "", err
+	}
 	c.domains.l.Lock()
 	defer c.domains.l.Unlock()
 
@@ -280,19 +297,40 @@ func (c *MemCache) PickProxy(req *http.Request) (string, error) {
 		delete(c.domains.targetFailures, domain)
 	}
 
-	for _, entry := range sortedList {
-		if _, failed := failedForTarget[entry.p.URI()]; failed {
+	// Prefer endpoints without a recent dial failure, then the least-used
+	// entry. Keep suspect exits as fallbacks and never rank their sources.
+	var preferred, fallback *proxyEntry
+	cutoff := time.Now().Add(-10 * time.Minute)
+	for _, entry := range c.proxies.pl {
+		if entry.quarantining {
 			continue
 		}
-		if _, has := candidate[entry.p.IP]; !has {
-			c.domains.dl[domain] = append(c.domains.dl[domain], &proxyEntry{
-				p: entry.p,
-				n: now,
-			})
-			entry.atomicAddN(1)
-			fmt.Println("[PIAB]", "proxy scheduling", "[✅]", req.Host, "-->", entry.p.URI())
-			return entry.p.URI(), nil
+		if _, has := candidate[entry.p.IP]; has {
+			continue
 		}
+		if len(failedForTarget) > 0 {
+			if _, failed := failedForTarget[entry.p.URI()]; failed {
+				continue
+			}
+		}
+		best := &preferred
+		if entry.lastDialFailure.After(cutoff) {
+			best = &fallback
+		}
+		if *best == nil || entry.getN() < (*best).getN() {
+			*best = entry
+		}
+	}
+	if preferred == nil {
+		preferred = fallback
+	}
+	if preferred != nil {
+		if err := req.Context().Err(); err != nil {
+			return "", err
+		}
+		c.domains.dl[domain] = append(c.domains.dl[domain], &proxyEntry{p: preferred.p, n: now})
+		preferred.atomicAddN(1)
+		return preferred.p.URI(), nil
 	}
 	return "", fmt.Errorf("%s:all(%d),domain(%s)", "No free agent can be used:", length, domain)
 }
@@ -302,8 +340,6 @@ func (c *MemCache) MarkProxyTargetFailure(proxyURI string, target string) {
 		return
 	}
 	c.domains.l.Lock()
-	defer c.domains.l.Unlock()
-
 	if c.domains.targetFailures == nil {
 		c.domains.targetFailures = make(map[string]map[string]time.Time)
 	}
@@ -315,8 +351,10 @@ func (c *MemCache) MarkProxyTargetFailure(proxyURI string, target string) {
 		failures = make(map[string]time.Time)
 		c.domains.targetFailures[target] = failures
 	}
-	failures[proxyURI] = time.Now().Add(c.domains.failureTTL)
-	fmt.Printf("[PIAB] proxy [⚠️] circuit opened for %s -> %s for %s\n", proxyURI, target, c.domains.failureTTL)
+	ttl := c.domains.failureTTL
+	failures[proxyURI] = time.Now().Add(ttl)
+	c.domains.l.Unlock()
+	fmt.Printf("[PIAB] proxy [⚠️] circuit opened for %s -> %s for %s\n", proxyURI, target, ttl)
 }
 
 // --- 代理生命周期 ---
@@ -324,9 +362,6 @@ func (c *MemCache) MarkProxyTargetFailure(proxyURI string, target string) {
 func (c *MemCache) UpsertProxy(p proxyinabox.Proxy) error {
 	c.failureMu.Lock()
 	defer c.failureMu.Unlock()
-
-	c.proxies.l.Lock()
-	defer c.proxies.l.Unlock()
 
 	// BUG-FIX: 持锁下检查锁定状态，防止 TOCTOU 竞态。必须在锁内检查，
 	// 确保 IsIPLocked 和 DB.Save 之间的时间窗口内不会被其他 goroutine 锁定。
@@ -348,10 +383,15 @@ func (c *MemCache) UpsertProxy(p proxyinabox.Proxy) error {
 	var existing proxyinabox.Proxy
 	if err := proxyinabox.DB.Where("ip = ? AND port = ? AND protocol = ?", p.IP, p.Port, p.Protocol).First(&existing).Error; err == nil {
 		p.Model = existing.Model
+	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return err
 	}
 	if e := proxyinabox.DB.Save(&p).Error; e != nil {
 		return e
 	}
+	c.clearFailureLocked(p.IP)
+	c.proxies.l.Lock()
+	defer c.proxies.l.Unlock()
 	// BUG-FIX: 只删除相同 URI 的代理，不删除同 IP 的其他端口代理，
 	// 避免同一 IP 的多端口代理被误删。
 	uri := p.URI()
@@ -364,9 +404,6 @@ func (c *MemCache) UpsertProxy(p proxyinabox.Proxy) error {
 	c.proxies.pl = append(c.proxies.pl, &proxyEntry{p: &p, n: 0})
 	c.proxies.index[uri] = struct{}{}
 	c.proxyRetryAfter.Delete(uri)
-	// A successful source validation is a genuine health success. Clear any
-	// sub-threshold failures so they cannot accumulate across successful runs.
-	c.clearFailureLocked(p.IP)
 	return nil
 }
 
@@ -377,9 +414,6 @@ func (c *MemCache) MarkVerifySuccess(p proxyinabox.Proxy, delay int64, verifyTim
 	if c.IsIPLocked(p.IP) {
 		return
 	}
-
-	c.proxies.l.Lock()
-	defer c.proxies.l.Unlock()
 
 	// BUG-FIX: 用显式 WHERE 定位 DB 记录，避免 p.ID 为零时 GORM 报 "WHERE conditions required"
 	updates := map[string]interface{}{
@@ -407,9 +441,10 @@ func (c *MemCache) MarkVerifySuccess(p proxyinabox.Proxy, delay int64, verifyTim
 	// LastVerify 永远不会被更新，导致 dashboard 显示超过 2h 未验证的代理。
 	uri := p.URI()
 	c.proxyRetryAfter.Delete(uri)
+	c.clearFailureLocked(p.IP)
+	c.proxies.l.Lock()
 	for _, e := range c.proxies.pl {
 		if e.p.URI() == uri {
-			c.clearFailureLocked(p.IP)
 			e.p.Available = true
 			e.p.ConsecutiveFailures = 0
 			e.p.Delay = delay
@@ -419,9 +454,11 @@ func (c *MemCache) MarkVerifySuccess(p proxyinabox.Proxy, delay int64, verifyTim
 			if deepVerified {
 				e.p.LastDeepVerify = verifyTime
 			}
+			c.proxies.l.Unlock()
 			return
 		}
 	}
+	c.proxies.l.Unlock()
 
 	// 验证失败会暂时从内存移除，但仍保留 SQLite 记录。定期验证随后成功时，
 	// 从 DB 重新加载完整行，以保留来源、地区等元数据后恢复到缓存。
@@ -430,7 +467,8 @@ func (c *MemCache) MarkVerifySuccess(p proxyinabox.Proxy, delay int64, verifyTim
 		fmt.Printf("[PIAB] verify [❎] reload proxy %s: %v\n", p.URI(), err)
 		return
 	}
-	c.clearFailureLocked(p.IP)
+	c.proxies.l.Lock()
+	defer c.proxies.l.Unlock()
 	c.proxies.pl = append(c.proxies.pl, &proxyEntry{p: &stored})
 	c.proxies.index[uri] = struct{}{}
 }
@@ -480,18 +518,24 @@ func (c *MemCache) MarkProxyUnavailable(proxyURI string) {
 // proxy-side transport failure, never for a target rejection or cancellation.
 // Returns true only when this call opened a new circuit.
 func (c *MemCache) RecordEndpointResult(uri string, started time.Time, success bool) bool {
-	if !success {
-		return c.quarantineEndpoint(uri, started)
-	}
 	c.proxies.l.Lock()
-	defer c.proxies.l.Unlock()
 	for _, entry := range c.proxies.pl {
-		if entry.p.URI() == uri {
+		if entry.p.URI() != uri || entry.quarantining {
+			continue
+		}
+		if success {
 			entry.lastDialSuccess = time.Now()
 			entry.lastDialFailure = time.Time{}
-			break
+		} else if !started.IsZero() && !started.Before(entry.p.LastVerify) && !started.Before(entry.lastDialSuccess) && !started.Before(entry.lastDialFailure) {
+			if !entry.lastDialFailure.IsZero() && time.Since(entry.lastDialFailure) <= time.Hour {
+				c.proxies.l.Unlock()
+				return c.quarantineEndpoint(uri, started)
+			}
+			entry.lastDialFailure = time.Now()
 		}
+		break
 	}
+	c.proxies.l.Unlock()
 	return false
 }
 
@@ -501,31 +545,26 @@ func (c *MemCache) quarantineEndpoint(proxyURI string, started time.Time) bool {
 	c.failureMu.Lock()
 	defer c.failureMu.Unlock()
 
+	// Recheck after acquiring the writer: recovery may have won the race.
 	c.proxies.l.Lock()
-	defer c.proxies.l.Unlock()
-
-	var proxyID uint
+	var pending *proxyEntry
 	for _, entry := range c.proxies.pl {
-		if entry.p.URI() != proxyURI {
+		if entry.p.URI() != proxyURI || entry.p.ID == 0 {
 			continue
 		}
-		if !started.IsZero() {
-			// Ignore a late failure from before recovery, and coalesce
-			// overlapping requests into a single observation.
-			if started.Before(entry.p.LastVerify) || started.Before(entry.lastDialSuccess) || started.Before(entry.lastDialFailure) {
-				return false
-			}
-			if entry.lastDialFailure.IsZero() || time.Since(entry.lastDialFailure) > time.Hour {
-				entry.lastDialFailure = time.Now()
-				return false
-			}
+		if !started.IsZero() && (entry.lastDialFailure.IsZero() || started.Before(entry.lastDialFailure) || started.Before(entry.lastDialSuccess) || started.Before(entry.p.LastVerify)) {
+			break
 		}
-		proxyID = entry.p.ID
+		pending = entry
+		pending.quarantining = true
 		break
 	}
-	if proxyID == 0 {
+	c.proxies.l.Unlock()
+	if pending == nil {
 		return false
 	}
+	defer func() { c.proxies.l.Lock(); pending.quarantining = false; c.proxies.l.Unlock() }()
+	proxyID := pending.p.ID
 
 	var stored proxyinabox.Proxy
 	if err := proxyinabox.DB.Select("id", "consecutive_failures").Where("id = ?", proxyID).First(&stored).Error; err != nil {
@@ -555,7 +594,9 @@ func (c *MemCache) quarantineEndpoint(proxyURI string, started time.Time) bool {
 	}
 
 	c.proxyRetryAfter.Store(proxyURI, retryAt)
+	c.proxies.l.Lock()
 	c.removeByURIFromCacheLocked(proxyURI)
+	c.proxies.l.Unlock()
 	fmt.Printf("[PIAB] proxy [⚠️] quarantined %s until %s\n", proxyURI, retryAt.Format(time.RFC3339))
 	return true
 }
@@ -568,16 +609,26 @@ func (c *MemCache) RecordFailure(ip string) bool {
 
 	var b proxyinabox.BlockedIP
 	if err := proxyinabox.DB.Where("ip = ?", ip).First(&b).Error; err != nil {
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return false
+		}
 		b = proxyinabox.BlockedIP{IP: ip}
 	}
 	b.ConsecutiveFailures++
 	locked := b.ConsecutiveFailures >= proxyFailureLockThreshold
 	if locked {
 		b.LockedUntil = time.Now().Add(proxyFailureLockDuration)
+		// Publish the IP lock only after both changes commit together.
+		err := proxyinabox.DB.Transaction(func(tx *gorm.DB) error {
+			if err := tx.Model(&proxyinabox.Proxy{}).Where("ip = ?", ip).Update("available", false).Error; err != nil {
+				return err
+			}
+			return tx.Save(&b).Error
+		})
+		if err != nil {
+			return false
+		}
 		c.lockedIPs.Store(ip, b.LockedUntil)
-		// Persist quarantine instead of deleting the proxy rows. After the lock
-		// expires, periodic verification can recover endpoints that became healthy.
-		proxyinabox.DB.Model(&proxyinabox.Proxy{}).Where("ip = ?", ip).Update("available", false)
 		c.proxies.l.Lock()
 		c.removeFromCacheLocked(ip)
 		c.proxies.l.Unlock()
@@ -587,8 +638,9 @@ func (c *MemCache) RecordFailure(ip string) bool {
 		if b.ConsecutiveFailures == proxyFailureLockThreshold {
 			fmt.Printf("[PIAB] IP [🔒] %s quarantined for %s after %d consecutive health-check failures\n", ip, proxyFailureLockDuration, b.ConsecutiveFailures)
 		}
+	} else {
+		proxyinabox.DB.Save(&b)
 	}
-	proxyinabox.DB.Save(&b)
 	return locked
 }
 
@@ -597,7 +649,7 @@ func (c *MemCache) IsIPLocked(ip string) bool {
 		if time.Now().Before(v.(time.Time)) {
 			return true
 		}
-		c.lockedIPs.Delete(ip)
+		c.lockedIPs.CompareAndDelete(ip, v)
 	}
 	return false
 }
@@ -620,7 +672,9 @@ func (c *MemCache) CleanupStaleProxies(threshold time.Duration) {
 	cutoff := time.Now().Add(-threshold)
 
 	var staleProxies []proxyinabox.Proxy
-	proxyinabox.DB.Where("last_verify < ? AND last_verify > ?", cutoff, time.Time{}).Find(&staleProxies)
+	if err := proxyinabox.DB.Select("ip", "port", "protocol").Where("last_verify < ? AND last_verify > ?", cutoff, time.Time{}).Find(&staleProxies).Error; err != nil {
+		return
+	}
 
 	if len(staleProxies) == 0 {
 		return
@@ -632,10 +686,19 @@ func (c *MemCache) CleanupStaleProxies(threshold time.Duration) {
 		return
 	}
 
-	c.proxies.l.Lock()
+	stale := make(map[string]struct{}, len(staleProxies))
 	for _, p := range staleProxies {
-		c.removeByURIFromCacheLocked(p.URI())
+		stale[p.URI()] = struct{}{}
 	}
+	c.proxies.l.Lock()
+	c.proxies.pl = slices.DeleteFunc(c.proxies.pl, func(entry *proxyEntry) bool {
+		uri := entry.p.URI()
+		_, remove := stale[uri]
+		if remove {
+			delete(c.proxies.index, uri)
+		}
+		return remove
+	})
 	c.proxies.l.Unlock()
 
 	fmt.Printf("[PIAB] stale cleanup [🧹] removed %d proxies inactive for 6+ months\n", result.RowsAffected)

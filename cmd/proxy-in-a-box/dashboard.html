@@ -120,6 +120,9 @@ tr:hover td{background:#ffffff06}
     <div class="stat-card" title="Approximate percentiles across completed requests, including retries and failures; excludes tunnel lifetime."><div class="label">P95 · HTTP / tunnel setup</div><div class="value" id="recentForwardLatency">—</div><div class="sub" id="recentForwardPercentiles"></div></div>
     <div class="stat-card"><div class="label">Success by attempt</div><div class="value" id="recentFirstAttempt">—</div><div class="sub" id="recentRetryOutcomes"></div></div>
     <div class="stat-card" title="Attempt and forwarding errors include recovered retries, not just failed requests."><div class="label">Failed attempts &amp; forwarding errors</div><div class="value" id="recentForwardErrors">—</div><div class="stat-card-scrollable"><div class="sub" id="recentForwardReasons"></div></div></div>
+    <div class="stat-card"><div class="label">CONNECT hedge wins / launches</div><div class="value" id="recentHedges">—</div><div class="sub" id="hedgePolicy"></div></div>
+    <div class="stat-card"><div class="label">Client cancellations</div><div class="value" id="recentCanceled">—</div><div class="sub" id="cancellationStages"></div></div>
+    <div class="stat-card"><div class="label">Canceled after</div><div class="sub" id="cancellationTimes"></div><div class="sub" id="cancellationAttempts"></div></div>
   </div>
 
   <div class="section"><h2>Maintenance</h2></div>
@@ -128,6 +131,7 @@ tr:hover td{background:#ffffff06}
     <div class="stat-card status-neutral" id="cardWaiting" title="Quarantined endpoints waiting for their retry time or IP lock to expire"><div class="label">Waiting for Retry <span class="status-pill" id="statusWaiting">Expected</span></div><div class="value" id="statWaiting">—</div><div class="sub" id="statWaitingSub">quarantined endpoints</div></div>
     <div class="stat-card status-gray" id="cardSourceHealth" title="Latest fetch state of configured proxy sources"><div class="label">Source Health <span class="status-pill" id="statusSourceHealth">Collecting</span></div><div class="value" id="statSourceHealth">—</div><div class="sub" id="statSourceHealthSub">errors / pending / total</div></div>
     <div class="stat-card status-gray" id="cardHealthChecks" title="Periodic health-check outcomes in the last 60 minutes; candidate checks are shown separately"><div class="label">Routine Checks <span class="status-pill" id="statusHealthChecks">Collecting</span></div><div class="value" id="statHealthChecks">—</div><div class="sub">success / failed (last 60m)</div><div class="sub" id="statHealthChecksSub">source candidates: —</div></div>
+    <div class="stat-card"><div class="label">SQLite errors · since start</div><div class="value" id="databaseErrors">—</div><div class="sub" id="databaseActivity"></div></div>
   </div>
 
   <div class="section"><h2>Sources</h2></div>
@@ -261,6 +265,16 @@ tr:hover td{background:#ffffff06}
     document.getElementById('recentForwardErrors').textContent=errors.reduce(function(sum,key){return sum+reasons[key]},0);
     document.getElementById('recentForwardReasons').textContent=['Endpoint circuits opened: '+(recent.endpoint_circuits_opened||0)].concat(errors.map(function(key){return key.replace(/_/g,' ')+': '+reasons[key]})).join(' · ');
 
+    document.getElementById('recentHedges').textContent=(recent.hedge_wins||0)+' / '+(recent.hedged_dials||0);
+    document.getElementById('hedgePolicy').textContent=policy.hedge_delay_ms?'Delay: '+latency(policy.hedge_delay_ms)+' · up to two simultaneous exits':'Disabled';
+    var stages=recent.canceled_by_stage||{},buckets=recent.canceled_after_buckets||[],attempts=recent.canceled_by_attempts_started||[];
+    document.getElementById('recentCanceled').textContent=reasons.client_canceled||0;
+    document.getElementById('cancellationStages').textContent=Object.keys(stages).map(function(k){return k.replace(/_/g,' ')+': '+stages[k]}).join(' · ');
+    document.getElementById('cancellationTimes').textContent=['≤1s','1–3s','3–5s','5–10s','>10s'].map(function(label,i){return label+': '+(buckets[i]||0)}).join(' · ');
+    document.getElementById('cancellationAttempts').textContent='Attempts started: '+(attempts.map(function(n,i){return n?i+': '+n:''}).filter(Boolean).join(' · ')||'—');
+    var db=stats.database||{};
+    document.getElementById('databaseErrors').textContent=(db.read_errors||0)+(db.write_errors||0);
+    document.getElementById('databaseActivity').textContent='Read: '+(db.read_errors||0)+' · write: '+(db.write_errors||0)+' · busy: '+(db.busy_errors||0)+' · slow (≥200 ms): '+(db.slow_queries||0)+' · longest: '+latency(db.longest_query_ms)+' · writer wait: '+(db.writer_wait_ms||0)+' ms · pool wait: '+(db.pool_wait_ms||0)+' ms';
     document.getElementById('statTraffic').textContent=formatBytes(rsTotal.bytes_transferred||0);
     var traffBadges='';
     for(var ti=0;ti<upKeys.length;ti++){

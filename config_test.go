@@ -22,6 +22,7 @@ upstream:
   request_timeout: 15s
   target_failure_ttl: 2m
   total_timeout: 23s
+  hedge_delay: 450ms
 verification:
   interval: 3h
   candidate_timeout: 2500ms
@@ -61,6 +62,7 @@ source_fetch:
 		"request":         {config.Upstream.RequestTimeout, 15 * time.Second},
 		"target failure":  {config.Upstream.TargetFailureTTL, 2 * time.Minute},
 		"total timeout":   {config.Upstream.TotalTimeout, 23 * time.Second},
+		"hedge delay":     {config.Upstream.HedgeDelay, 450 * time.Millisecond},
 	}
 	for name, duration := range durations {
 		if duration.got != duration.want {

@@ -227,6 +227,7 @@ var rootCmd = &cobra.Command{
 			}
 			stats := map[string]interface{}{
 				"version":     version,
+				"database":    pool.DatabaseStats(),
 				"total":       len(proxies),
 				"quarantined": maintenance.QuarantinedReady + maintenance.QuarantinedWaiting,
 				"maintenance": maintenance,
@@ -388,6 +389,7 @@ func newMITM(pool *service.MemCache) *mitm.MITM {
 		Scheduler:                     pool.PickProxy,
 		OnEndpointResult:              pool.RecordEndpointResult,
 		UpstreamTotalTimeout:          proxyinabox.Config.Upstream.TotalTimeout,
+		UpstreamHedgeDelay:            proxyinabox.Config.Upstream.HedgeDelay,
 		MaxUpstreamAttempts:           proxyinabox.Config.Upstream.MaxAttempts,
 		UpstreamConnectTimeout:        proxyinabox.Config.Upstream.ConnectTimeout,
 		UpstreamHandshakeTimeout:      proxyinabox.Config.Upstream.HandshakeTimeout,

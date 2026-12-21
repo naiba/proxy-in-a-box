@@ -112,7 +112,8 @@ enable_mitm: false
 # Upstream proxy resilience (all optional; defaults shown)
 upstream:
   max_attempts: 5              # distinct exits for bodyless GET/HEAD/OPTIONS/TRACE and CONNECT setup (max 10)
-  connect_timeout: 3s          # TCP connection timeout to an upstream proxy
+  connect_timeout: 2s          # TCP connection timeout to an upstream proxy
+  hedge_delay: 600ms           # CONNECT only; negative disables, zero uses the default
   handshake_timeout: 7s        # CONNECT/SOCKS/TLS handshake timeout
   response_header_timeout: 12s # response-header timeout
   request_timeout: 20s         # timeout for one upstream HTTP attempt
@@ -151,6 +152,12 @@ Failed endpoints back off for 30 minutes, 2 hours, 6 hours, and then 24 hours. R
 By default the proxy tries up to five different exits. Only bodyless safe methods and CONNECT setup can retry. Ordinary HTTP responses, including 403, 429 and 5xx, are forwarded without replay. A 407 quarantines the authenticating proxy. A rejected CONNECT destination only opens a circuit for that proxy/target pair.
 
 Two consecutive independent connection or handshake failures within an hour suspend a single protocol/IP/port. Overlapping failures count once. A successful connection or health check resets the streak. After a one-minute cooldown, the next routine sweep checks the endpoint before restoring it. Business requests never trigger an IP-wide ban. Client cancellation and overall budget expiry do not penalize proxies.
+
+For a slow CONNECT handshake, a second exit may start after `hedge_delay`. At most two handshakes run at once and both count toward `max_attempts`. Only the winning tunnel carries client data. Canceled competitors are closed without reporting a failure. Regular HTTP requests never run in parallel. An endpoint with a recent transport failure is a fallback for ten minutes unless it recovers sooner. This does not affect source scheduling.
+
+`hedged_dials` counts overlapping launches and `hedge_wins` counts those that established the client tunnel. Success is attributed to the winning launch number. Client cancellations are grouped by stage (`canceled_by_stage`), attempts started (array index starts at zero), and elapsed time (`canceled_after_buckets`: ≤1s, 1–3s, 3–5s, 5–10s, >10s, inclusive upper bounds).
+
+SQLite uses WAL. Keep the data directory on local writable storage; copying only the live `.db` file can miss committed changes. The `database` field of `/api/stats` reports cumulative slow queries (≥200ms), read and write errors, busy errors (a subset), and pool and writer wait times.
 
 `request_stats.diagnostics` in `/api/stats` contains lifetime (`all`) and rolling 60-calendar-minute (`recent_60m`) counts. Success means an HTTP response was forwarded or a CONNECT tunnel established, not necessarily an origin 2xx. `success_by_attempt` starts with first-try successes. `failure_reasons` includes errors recovered by retries; `retries_exhausted` and `budget_expired` count requests. P50/P95/P99 are approximate histogram upper bounds in milliseconds, including retries and failures but not tunnel lifetime.
 
