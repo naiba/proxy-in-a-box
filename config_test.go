@@ -21,6 +21,7 @@ upstream:
   response_header_timeout: 9s
   request_timeout: 15s
   target_failure_ttl: 2m
+  total_timeout: 23s
 verification:
   interval: 3h
   candidate_timeout: 2500ms
@@ -59,6 +60,7 @@ source_fetch:
 		"response header": {config.Upstream.ResponseHeaderTimeout, 9 * time.Second},
 		"request":         {config.Upstream.RequestTimeout, 15 * time.Second},
 		"target failure":  {config.Upstream.TargetFailureTTL, 2 * time.Minute},
+		"total timeout":   {config.Upstream.TotalTimeout, 23 * time.Second},
 	}
 	for name, duration := range durations {
 		if duration.got != duration.want {

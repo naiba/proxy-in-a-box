@@ -114,6 +114,14 @@ tr:hover td{background:#ffffff06}
     <div class="stat-card status-gray" id="cardValidation"><div class="label">Validation Load <span class="status-pill" id="statusValidation">Collecting</span></div><div class="value" id="statValidation">—</div><div class="stat-card-scrollable"><div class="sub" id="statValidationSub">active workers / queues / crawler traffic</div></div></div>
   </div>
 
+  <div class="section"><h2>Proxy requests · last 60 minutes</h2></div>
+  <div class="stats">
+    <div class="stat-card" title="CONNECT counts tunnel establishment, not the encrypted target response. HTTP counts fully forwarded responses, including 4xx and 5xx."><div class="label">Forwarding success</div><div class="value" id="recentForwardRate">—</div><div class="sub" id="recentForwardOutcomes"></div></div>
+    <div class="stat-card" title="Approximate percentiles across completed requests, including retries and failures; excludes tunnel lifetime."><div class="label">P95 · HTTP / tunnel setup</div><div class="value" id="recentForwardLatency">—</div><div class="sub" id="recentForwardPercentiles"></div></div>
+    <div class="stat-card"><div class="label">Success by attempt</div><div class="value" id="recentFirstAttempt">—</div><div class="sub" id="recentRetryOutcomes"></div></div>
+    <div class="stat-card" title="Attempt and forwarding errors include recovered retries, not just failed requests."><div class="label">Failed attempts &amp; forwarding errors</div><div class="value" id="recentForwardErrors">—</div><div class="stat-card-scrollable"><div class="sub" id="recentForwardReasons"></div></div></div>
+  </div>
+
   <div class="section"><h2>Maintenance</h2></div>
   <div class="stats">
     <div class="stat-card status-gray" id="cardChecksDue" title="Endpoints ready for a periodic health check; actively blocked IPs are excluded"><div class="label">Checks Due <span class="status-pill" id="statusChecksDue">Collecting</span></div><div class="value" id="statChecksDue">—</div><div class="sub" id="statChecksDueSub">healthy / retry ready</div></div>
@@ -240,6 +248,18 @@ tr:hover td{background:#ffffff06}
     document.getElementById('statRequestsSub').innerHTML=
       'success: '+(rsTotal.success_requests||0)+' / failed: '+(rsTotal.failed_requests||0)+' ('+Math.round(rate*100)+'%)'+
       (reqBadges?'<div class="protocol-badges" style="margin-top:6px">'+reqBadges+'</div>':'');
+
+    var policy=rs.diagnostics||{},recent=policy.recent_60m||{},reasons=recent.failure_reasons||{},wins=recent.success_by_attempt||[];
+    var errors=Object.keys(reasons).sort(function(a,b){return reasons[b]-reasons[a]});
+    function latency(ms){return ms?(ms<1000?ms+' ms':(ms/1000).toFixed(2)+' s'):'—'}
+    document.getElementById('recentForwardRate').textContent=recent.completed?(recent.success_rate*100).toFixed(1)+'%':'—';
+    document.getElementById('recentForwardOutcomes').textContent=(recent.succeeded||0)+' / '+(recent.completed||0)+' completed · CONNECT established: '+(recent.tunnels_established||0)+' (not target status) · HTTP forwarded: '+(recent.http_responses||0)+' (4xx: '+(recent.http_4xx||0)+', 5xx: '+(recent.http_5xx||0)+')';
+    document.getElementById('recentForwardLatency').textContent=latency(recent.p95_ms);
+    document.getElementById('recentForwardPercentiles').textContent='P50: '+latency(recent.p50_ms)+' · P99: '+latency(recent.p99_ms)+' · TCP timeout: '+latency(policy.connect_timeout_ms)+' · total budget: '+latency(policy.total_timeout_ms);
+    document.getElementById('recentFirstAttempt').textContent=(wins[0]||0)+' first try';
+    document.getElementById('recentRetryOutcomes').textContent=wins.slice(1,policy.max_attempts).map(function(n,i){return '#'+(i+2)+': '+n}).concat(['exhausted: '+(recent.retries_exhausted||0),'budget expired: '+(recent.budget_expired||0)]).join(' · ');
+    document.getElementById('recentForwardErrors').textContent=errors.reduce(function(sum,key){return sum+reasons[key]},0);
+    document.getElementById('recentForwardReasons').textContent=['Endpoint circuits opened: '+(recent.endpoint_circuits_opened||0)].concat(errors.map(function(key){return key.replace(/_/g,' ')+': '+reasons[key]})).join(' · ');
 
     document.getElementById('statTraffic').textContent=formatBytes(rsTotal.bytes_transferred||0);
     var traffBadges='';

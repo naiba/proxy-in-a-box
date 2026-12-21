@@ -40,6 +40,34 @@ func candidateList(source string, first, count int) candidateBatch {
 	return b
 }
 
+type candidateWriteCache struct {
+	testCache
+	err error
+}
+
+func (c *candidateWriteCache) UpsertProxy(proxyinabox.Proxy) error { return c.err }
+
+func TestCandidateWriteLockIsNotPersistenceFailure(t *testing.T) {
+	setupCandidateQueue(t, 1, "feed")
+	p := candidateList("feed", 8080, 1).proxies[0]
+	p.Source = "feed"
+	cache := &candidateWriteCache{err: fmt.Errorf("upsert: %w", proxyinabox.ErrIPLocked)}
+	proxyinabox.CI = cache
+	locked, failed := runtimeMetrics.skipIPLocked.Load(), runtimeMetrics.failPersistence.Load()
+	saveVerifiedCandidate(1, p)
+	if runtimeMetrics.skipIPLocked.Load() != locked+1 || runtimeMetrics.failPersistence.Load() != failed || sourceCandidateSnapshot(p.Source).RecentChecks != 0 {
+		t.Fatal("concurrent IP lock recorded as a failed check or write")
+	}
+	cache.err = fmt.Errorf("database write failed")
+	saveVerifiedCandidate(1, p)
+	cache.err = nil
+	saveVerifiedCandidate(1, p)
+	s := sourceCandidateSnapshot(p.Source)
+	if s.Failure != 1 || s.Success != 1 || runtimeMetrics.failPersistence.Load() != failed+1 || runtimeMetrics.skipIPLocked.Load() != locked+1 {
+		t.Fatalf("write outcomes: %+v", s)
+	}
+}
+
 func TestCandidateLimitsIndependentOfYield(t *testing.T) {
 	setupCandidateQueue(t, 10, "active", "quiet")
 	for range 256 {

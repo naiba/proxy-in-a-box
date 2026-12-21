@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestDump_GzipResponsePreservesBodyAndHeaders(t *testing.T) {
@@ -168,8 +169,8 @@ func TestDump_StillTreatsProxyAuthRequiredAsProxyFailure(t *testing.T) {
 	}
 }
 
-func TestTunnelHTTPS_ProxyConnectErrorsTriggerProxyFailure(t *testing.T) {
-	for _, status := range []int{http.StatusForbidden, http.StatusProxyAuthRequired} {
+func TestTunnelHTTPS_OnlyAuthRejectionQuarantinesProxy(t *testing.T) {
+	for _, status := range []int{http.StatusForbidden, http.StatusProxyAuthRequired, http.StatusTooManyRequests, http.StatusBadGateway} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method != http.MethodConnect {
@@ -179,10 +180,13 @@ func TestTunnelHTTPS_ProxyConnectErrorsTriggerProxyFailure(t *testing.T) {
 			}))
 			defer proxy.Close()
 
-			var failures atomic.Int32
+			var failures, targets, endpoints atomic.Int32
 			m := &MITM{
-				Scheduler:      func(*http.Request) (string, error) { return proxy.URL, nil },
-				OnProxyFailure: func(string) { failures.Add(1) },
+				MaxUpstreamAttempts:  1,
+				OnEndpointResult:     func(string, time.Time, bool) bool { endpoints.Add(1); return false },
+				OnProxyTargetFailure: func(string, string) { targets.Add(1) },
+				Scheduler:            func(*http.Request) (string, error) { return proxy.URL, nil },
+				OnProxyFailure:       func(string) { failures.Add(1) },
 			}
 			recorder := httptest.NewRecorder()
 			request := httptest.NewRequest(http.MethodConnect, "https://target.test:443", nil)
@@ -192,8 +196,12 @@ func TestTunnelHTTPS_ProxyConnectErrorsTriggerProxyFailure(t *testing.T) {
 			if recorder.Code != http.StatusBadGateway {
 				t.Errorf("status = %d, want %d", recorder.Code, http.StatusBadGateway)
 			}
-			if got := failures.Load(); got != 1 {
-				t.Errorf("OnProxyFailure calls = %d, want 1 for CONNECT %d", got, status)
+			var want int32
+			if status == http.StatusProxyAuthRequired {
+				want = 1
+			}
+			if failures.Load() != want || targets.Load() != 1 || endpoints.Load() != 0 {
+				t.Errorf("CONNECT %d: quarantine=%d target=%d transport=%d", status, failures.Load(), targets.Load(), endpoints.Load())
 			}
 		})
 	}

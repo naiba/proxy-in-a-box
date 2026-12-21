@@ -41,6 +41,7 @@ type Conf struct {
 		ResponseHeaderTimeout time.Duration `mapstructure:"response_header_timeout"`
 		RequestTimeout        time.Duration `mapstructure:"request_timeout"`
 		TargetFailureTTL      time.Duration `mapstructure:"target_failure_ttl"`
+		TotalTimeout          time.Duration `mapstructure:"total_timeout"`
 	} `mapstructure:"upstream"`
 	// Verification controls candidate and recurring health checks. Zero values use the
 	// conservative defaults defined by the crawler and service packages.

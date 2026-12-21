@@ -2,7 +2,10 @@ package mitm
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -33,16 +36,67 @@ type httpConnectDialer struct {
 // deadline installed for the proxy protocol handshake. Callers clear it only
 // after CONNECT/SOCKS negotiation has completed successfully.
 type deadlineDialer struct {
-	connectTimeout   time.Duration
-	handshakeTimeout time.Duration
+	ctx                              context.Context
+	connectTimeout, handshakeTimeout time.Duration
+	stop                             func() bool
 }
 
-func (d deadlineDialer) Dial(network, addr string) (net.Conn, error) {
-	conn, err := net.DialTimeout(network, addr, d.connectTimeout)
+func dialProxyTCP(ctx context.Context, network, addr string, timeout time.Duration) (net.Conn, error) {
+	dialer := net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}
+	conn, err := dialer.DialContext(ctx, network, addr)
+	if err != nil {
+		return nil, &proxyTCPError{cause: err}
+	}
+	return conn, nil
+}
+
+func (d *deadlineDialer) Dial(network, addr string) (net.Conn, error) {
+	conn, err := dialProxyTCP(d.ctx, network, addr, d.connectTimeout)
 	if err != nil {
 		return nil, err
 	}
 	if err := conn.SetDeadline(time.Now().Add(d.handshakeTimeout)); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	// x/net's legacy Dial path has no cancellation during negotiation.
+	d.stop = context.AfterFunc(d.ctx, func() { conn.Close() })
+	return conn, nil
+}
+
+func (m *MITM) dialTunnel(ctx context.Context, p *url.URL, network, target string) (net.Conn, error) {
+	forward := &deadlineDialer{ctx: ctx, connectTimeout: m.upstreamConnectTimeout(), handshakeTimeout: m.upstreamHandshakeTimeout()}
+	dialer, err := xproxy.FromURL(p, forward)
+	if err != nil {
+		return nil, err
+	}
+	if socks, ok := dialer.(*socks4Dialer); ok {
+		socks.ctx = ctx
+	}
+	conn, err := dialer.Dial(network, target)
+	if forward.stop != nil {
+		forward.stop()
+	}
+	if ctx.Err() != nil {
+		if conn != nil {
+			conn.Close()
+		}
+		return nil, ctx.Err()
+	}
+	if err != nil {
+		// SOCKS5 destination failures are untyped in x/net. Do not trip a
+		// global endpoint circuit for a negative destination reply.
+		if p.Scheme == "socks5" || p.Scheme == "socks5h" {
+			var tcp *proxyTCPError
+			var ne net.Error
+			transportFailure := errors.As(err, &tcp) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) || (errors.As(err, &ne) && ne.Timeout())
+			if !transportFailure {
+				return nil, fmt.Errorf("%w: %w", errTargetRejected, err)
+			}
+		}
+		return nil, fmt.Errorf("%w: %w", errProxyHandshake, err)
+	}
+	if err := conn.SetDeadline(time.Time{}); err != nil {
 		conn.Close()
 		return nil, err
 	}
@@ -84,6 +138,7 @@ func (d *httpConnectDialer) Dial(network, addr string) (net.Conn, error) {
 // BUG-FIX: golang.org/x/net/proxy 只内置 SOCKS5 支持，socks4:// scheme 未注册会
 // 导致 "unknown scheme: socks4" 错误，所有 SOCKS4 代理验证必然失败
 type socks4Dialer struct {
+	ctx       context.Context
 	proxyAddr string
 	forward   xproxy.Dialer
 }
@@ -100,24 +155,28 @@ func (d *socks4Dialer) Dial(network, addr string) (net.Conn, error) {
 		return nil, err
 	}
 	port, err := strconv.Atoi(portStr)
-	if err != nil {
+	if err != nil || port < 1 || port > 65535 {
 		conn.Close()
-		return nil, fmt.Errorf("socks4: invalid port %q", portStr)
+		return nil, fmt.Errorf("%w: socks4: invalid port %q", errTargetRejected, portStr)
 	}
 
 	ip := net.ParseIP(host)
 	if ip == nil {
-		ips, err := net.ResolveIPAddr("ip4", host)
-		if err != nil {
-			conn.Close()
-			return nil, fmt.Errorf("socks4: cannot resolve %s: %w", host, err)
+		ctx := d.ctx
+		if ctx == nil {
+			ctx = context.Background()
 		}
-		ip = ips.IP
+		ips, err := net.DefaultResolver.LookupIP(ctx, "ip4", host)
+		if err != nil || len(ips) == 0 {
+			conn.Close()
+			return nil, fmt.Errorf("%w: socks4 cannot resolve %s: %v", errTargetRejected, host, err)
+		}
+		ip = ips[0]
 	}
 	ip4 := ip.To4()
 	if ip4 == nil {
 		conn.Close()
-		return nil, fmt.Errorf("socks4: IPv6 not supported, got %s", ip)
+		return nil, fmt.Errorf("%w: socks4: IPv6 not supported, got %s", errTargetRejected, ip)
 	}
 
 	// SOCKS4 请求: VER(1) CMD(1) DSTPORT(2) DSTIP(4) USERID(variable) NULL(1)
@@ -135,15 +194,19 @@ func (d *socks4Dialer) Dial(network, addr string) (net.Conn, error) {
 
 	// SOCKS4 响应: VN(1) CD(1) DSTPORT(2) DSTIP(4) — 共 8 字节
 	var resp [8]byte
-	if _, err := conn.Read(resp[:]); err != nil {
+	if _, err := io.ReadFull(conn, resp[:]); err != nil {
 		conn.Close()
 		return nil, err
 	}
 
 	// CD: 0x5A (90) = granted
+	if resp[0] != 0 {
+		conn.Close()
+		return nil, fmt.Errorf("invalid SOCKS4 response version: %d", resp[0])
+	}
 	if resp[1] != 0x5A {
 		conn.Close()
-		return nil, fmt.Errorf("socks4: request rejected, code=0x%02X", resp[1])
+		return nil, fmt.Errorf("%w: socks4 code=0x%02X", errTargetRejected, resp[1])
 	}
 
 	return conn, nil

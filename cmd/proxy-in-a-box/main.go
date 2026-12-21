@@ -136,12 +136,13 @@ var rootCmd = &cobra.Command{
 		proxyinabox.Init(configFilePath)
 		fmt.Printf("[PIAB] startup [⏱️] database ready after %s\n", time.Since(startupStarted).Round(time.Millisecond))
 		fmt.Println("[PIAB]", "main", "[😁]", proxyinabox.Config.Sys.Name, version)
-		proxyinabox.CI = service.NewMemCache()
+		pool := service.NewMemCache()
+		proxyinabox.CI = pool
 		fmt.Printf("[PIAB] startup [⏱️] cache ready after %s\n", time.Since(startupStarted).Round(time.Millisecond))
 
 		crawler.Init()
 
-		m = newMITM()
+		m = newMITM(pool)
 		m.Init()
 
 		m.ServeHTTP()
@@ -238,6 +239,7 @@ var rootCmd = &cobra.Command{
 				"request_stats": map[string]interface{}{
 					"total":       mitm.GlobalRequestStats.Snapshot(),
 					"by_upstream": mitm.GlobalUpstreamStats.Snapshot(),
+					"diagnostics": m.RequestDiagnostics(time.Now()),
 				},
 			}
 			w.Header().Set("Content-Type", "application/json")
@@ -377,13 +379,15 @@ func maintenanceSummary(ps *service.ProxyService, sources []crawler.SourceStatus
 	return snapshot, nil
 }
 
-func newMITM() *mitm.MITM {
+func newMITM(pool *service.MemCache) *mitm.MITM {
 	m := &mitm.MITM{
 		ListenHTTPS:                   proxyinabox.Config.EnableMITM,
 		EnableMITM:                    proxyinabox.Config.EnableMITM,
 		HTTPAddr:                      httpProxyAddr,
 		HTTPSAddr:                     httpsProxyAddr,
-		Scheduler:                     proxyinabox.CI.PickProxy,
+		Scheduler:                     pool.PickProxy,
+		OnEndpointResult:              pool.RecordEndpointResult,
+		UpstreamTotalTimeout:          proxyinabox.Config.Upstream.TotalTimeout,
 		MaxUpstreamAttempts:           proxyinabox.Config.Upstream.MaxAttempts,
 		UpstreamConnectTimeout:        proxyinabox.Config.Upstream.ConnectTimeout,
 		UpstreamHandshakeTimeout:      proxyinabox.Config.Upstream.HandshakeTimeout,
@@ -392,12 +396,8 @@ func newMITM() *mitm.MITM {
 		Filter: func(req *http.Request) error {
 			return nil
 		},
-		OnProxyFailure: func(proxyURI string) {
-			proxyinabox.CI.MarkProxyUnavailable(proxyURI)
-		},
-		OnProxyTargetFailure: func(proxyURI string, target string) {
-			proxyinabox.CI.MarkProxyTargetFailure(proxyURI, target)
-		},
+		OnProxyFailure:       pool.MarkProxyUnavailable,
+		OnProxyTargetFailure: pool.MarkProxyTargetFailure,
 	}
 	if proxyinabox.Config.EnableMITM {
 		m.TLSConf = &mitm.TLSConfig{

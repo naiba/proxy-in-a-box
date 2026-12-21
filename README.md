@@ -111,11 +111,12 @@ enable_mitm: false
 
 # Upstream proxy resilience (all optional; defaults shown)
 upstream:
-  max_attempts: 3              # distinct exits tried for GET/HEAD/OPTIONS/TRACE and HTTPS CONNECT
-  connect_timeout: 5s          # TCP connection timeout to an upstream proxy
+  max_attempts: 5              # distinct exits for bodyless GET/HEAD/OPTIONS/TRACE and CONNECT setup (max 10)
+  connect_timeout: 3s          # TCP connection timeout to an upstream proxy
   handshake_timeout: 7s        # CONNECT/SOCKS/TLS handshake timeout
   response_header_timeout: 12s # response-header timeout
-  request_timeout: 20s         # total timeout for one upstream HTTP attempt
+  request_timeout: 20s         # timeout for one upstream HTTP attempt
+  total_timeout: 20s           # shared HTTP forwarding / CONNECT setup budget; excludes established tunnels
   target_failure_ttl: 10m      # circuit-breaker TTL for one proxy/target pair
 
 # Proxy health checks (all optional; defaults shown)
@@ -144,6 +145,16 @@ moli:
 ```
 
 Failed endpoints back off for 30 minutes, 2 hours, 6 hours, and then 24 hours. Repeated candidates returned by a source respect the same delay instead of consuming bandwidth on every source refresh.
+
+### Proxy requests and failure isolation
+
+By default the proxy tries up to five different exits. Only bodyless safe methods and CONNECT setup can retry. Ordinary HTTP responses, including 403, 429 and 5xx, are forwarded without replay. A 407 quarantines the authenticating proxy. A rejected CONNECT destination only opens a circuit for that proxy/target pair.
+
+Two consecutive independent connection or handshake failures within an hour suspend a single protocol/IP/port. Overlapping failures count once. A successful connection or health check resets the streak. After a one-minute cooldown, the next routine sweep checks the endpoint before restoring it. Business requests never trigger an IP-wide ban. Client cancellation and overall budget expiry do not penalize proxies.
+
+`request_stats.diagnostics` in `/api/stats` contains lifetime (`all`) and rolling 60-calendar-minute (`recent_60m`) counts. Success means an HTTP response was forwarded or a CONNECT tunnel established, not necessarily an origin 2xx. `success_by_attempt` starts with first-try successes. `failure_reasons` includes errors recovered by retries; `retries_exhausted` and `budget_expired` count requests. P50/P95/P99 are approximate histogram upper bounds in milliseconds, including retries and failures but not tunnel lifetime.
+
+### Candidate scheduling
 
 Fetch intervals are measured from the start of each fetch. Slow downloads skip missed ticks rather than overlapping. Fetches continue even when all validators are busy. Each source holds one bounded batch of deduplicated candidates. Successful refreshes replace only unsent candidates; failed fetches leave the previous batch intact. Nonempty sources take turns sending one candidate at a time. Yield over the last 256 checks is for reporting only and never affects limits or order.
 

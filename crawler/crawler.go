@@ -2,6 +2,7 @@ package crawler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -290,20 +291,28 @@ func validator(id int, validateJobs chan proxyinabox.Proxy) {
 			p.LastVerify = verifiedAt
 			p.LastDeepVerify = verifiedAt
 
-			if e := proxyinabox.CI.UpsertProxy(p); e == nil {
-				checkCounters.recordCandidate(true)
-				recordSourceCandidateResult(p.Source, true)
-				candidateFailures.clear(proxy)
-				if proxyinabox.Config.Debug {
-					fmt.Println("[PIAB]", "crawler", "[✅]", id, "find a available proxy", p)
-				}
-			} else {
-				checkCounters.recordCandidate(false)
-				recordSourceCandidateResult(p.Source, false)
-				runtimeMetrics.failPersistence.Add(1)
-				fmt.Println("[PIAB]", "crawler", "[❎]", id, "error save proxy", e.Error())
-			}
+			saveVerifiedCandidate(id, p)
 		}()
+	}
+}
+
+func saveVerifiedCandidate(id int, p proxyinabox.Proxy) {
+	err := proxyinabox.CI.UpsertProxy(p)
+	if errors.Is(err, proxyinabox.ErrIPLocked) {
+		// Another check locked the IP after admission, not a failed write.
+		runtimeMetrics.skipIPLocked.Add(1)
+		return
+	}
+	checkCounters.recordCandidate(err == nil)
+	recordSourceCandidateResult(p.Source, err == nil)
+	if err != nil {
+		runtimeMetrics.failPersistence.Add(1)
+		fmt.Println("[PIAB]", "crawler", "[❎]", id, "error save proxy", err)
+		return
+	}
+	candidateFailures.clear(p.URI())
+	if proxyinabox.Config.Debug {
+		fmt.Println("[PIAB]", "crawler", "[✅]", id, "found an available proxy", p)
 	}
 }
 

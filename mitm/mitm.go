@@ -14,15 +14,14 @@ import (
 	"time"
 
 	"github.com/patrickmn/go-cache"
-	xproxy "golang.org/x/net/proxy"
 )
 
 const (
 	version                              = "1.0"
 	basename                             = "NBMITM"
-	defaultMaxUpstreamAttempts           = 3
+	defaultMaxUpstreamAttempts           = 5
 	maxConfiguredUpstreamAttempts        = 10
-	defaultUpstreamConnectTimeout        = 5 * time.Second
+	defaultUpstreamConnectTimeout        = 3 * time.Second
 	defaultUpstreamHandshakeTimeout      = 7 * time.Second
 	defaultUpstreamResponseHeaderTimeout = 12 * time.Second
 	defaultUpstreamRequestTimeout        = 20 * time.Second
@@ -52,12 +51,15 @@ type MITM struct {
 	// OnProxyTargetFailure temporarily excludes one upstream for one target.
 	// Target-specific failures must not quarantine an otherwise healthy proxy.
 	OnProxyTargetFailure func(proxyURI string, target string)
+	OnEndpointResult     func(proxyURI string, started time.Time, success bool) bool
+	metrics              requestMetrics
 
 	MaxUpstreamAttempts           int
 	UpstreamConnectTimeout        time.Duration
 	UpstreamHandshakeTimeout      time.Duration
 	UpstreamResponseHeaderTimeout time.Duration
 	UpstreamRequestTimeout        time.Duration
+	UpstreamTotalTimeout          time.Duration
 
 	cache       *cache.Cache
 	pk          *rsa.PrivateKey
@@ -166,6 +168,9 @@ func (m *MITM) nextProxy(r *http.Request, tried map[string]struct{}) (string, er
 	}
 	var lastDuplicate string
 	for range m.upstreamAttemptLimit() * 2 {
+		if err := r.Context().Err(); err != nil {
+			return "", err
+		}
 		proxyURI, err := m.Scheduler(r)
 		if err != nil {
 			return "", err
@@ -209,10 +214,9 @@ func (m *MITM) ServeHTTP() {
 }
 
 func (m *MITM) serve(w http.ResponseWriter, r *http.Request) {
-	GlobalRequestStats.TotalRequests.Add(1)
-
 	if m.Filter != nil {
 		if e := m.Filter(r); e != nil {
+			GlobalRequestStats.TotalRequests.Add(1)
 			GlobalRequestStats.FailedRequests.Add(1)
 			http.Error(w, e.Error(), http.StatusProxyAuthRequired)
 			return
@@ -235,7 +239,7 @@ func (m *MITM) injectHTTPS(resp http.ResponseWriter, req *http.Request) {
 
 	cert, err := m.FakeCert(host)
 	if err != nil {
-		// BUG-FIX: 之前 injectHTTPS 的失败路径漏掉了 FailedRequests 计数，导致 Total ≠ Success + Failed
+		GlobalRequestStats.TotalRequests.Add(1)
 		GlobalRequestStats.FailedRequests.Add(1)
 		msg := fmt.Sprintf("[MITM] injectHTTPS [💖] Could not get mitm cert for name: %s\nerror: %s", host, err)
 		badGateWay(resp, msg)
@@ -245,6 +249,7 @@ func (m *MITM) injectHTTPS(resp http.ResponseWriter, req *http.Request) {
 	// handle connection
 	connIn, _, err := resp.(http.Hijacker).Hijack()
 	if err != nil {
+		GlobalRequestStats.TotalRequests.Add(1)
 		GlobalRequestStats.FailedRequests.Add(1)
 		msg := fmt.Sprintf("[MITM] injectHTTPS [💖] Unable to access underlying connection from client: %s", err)
 		badGateWay(resp, msg)
@@ -272,93 +277,52 @@ func (m *MITM) injectHTTPS(resp http.ResponseWriter, req *http.Request) {
 
 // tunnelHTTPS 不解密 HTTPS 流量，直接建立 TCP 隧道透传，客户端与目标服务器直接完成 TLS 握手
 func (m *MITM) tunnelHTTPS(w http.ResponseWriter, r *http.Request) {
-	targetKey := r.Host
-	targetAddr := targetKey
-	if !strings.Contains(targetAddr, ":") {
-		targetAddr += ":443"
+	r, observation, finish := m.beginRequest(r, true)
+	defer finish()
+	targetAddr := r.Host
+	if _, _, err := net.SplitHostPort(targetAddr); err != nil {
+		targetAddr = net.JoinHostPort(strings.Trim(targetAddr, "[]"), "443")
 	}
-	if targetKey == "" {
-		targetKey = targetAddr
-	}
-
-	tried := make(map[string]struct{})
-	var attemptErrors []error
 	var remoteConn net.Conn
-	var upstreamProto string
-	var upstreamStats *RequestStats
-
-	for attempt := 1; attempt <= m.upstreamAttemptLimit(); attempt++ {
-		proxyURI, schedErr := m.nextProxy(r, tried)
-		if schedErr != nil {
-			attemptErrors = append(attemptErrors, fmt.Errorf("schedule attempt %d: %w", attempt, schedErr))
-			break
-		}
-		proxyURL, parseErr := url.Parse(proxyURI)
-		if parseErr != nil {
-			m.reportTargetFailure(proxyURI, targetKey)
-			attemptErrors = append(attemptErrors, fmt.Errorf("parse upstream %s: %w", proxyURI, parseErr))
-			continue
-		}
-
-		upstreamProto = proxyURL.Scheme
-		upstreamStats = GlobalUpstreamStats.Get(upstreamProto)
-		upstreamStats.TotalRequests.Add(1)
-
-		// Bound both the TCP connection to the public proxy and its protocol
-		// handshake. A silent CONNECT endpoint must never hold the client forever.
-		dialer, dialErr := xproxy.FromURL(proxyURL, deadlineDialer{
-			connectTimeout:   m.upstreamConnectTimeout(),
-			handshakeTimeout: m.upstreamHandshakeTimeout(),
-		})
-		if dialErr == nil {
-			remoteConn, dialErr = dialer.Dial("tcp", targetAddr)
-		}
-		if dialErr != nil {
-			var connectErr *ProxyConnectError
-			if errors.As(dialErr, &connectErr) &&
-				(connectErr.StatusCode == http.StatusProxyAuthRequired || connectErr.StatusCode == http.StatusForbidden) {
-				if m.OnProxyFailure != nil {
-					m.OnProxyFailure(proxyURI)
-				}
-			}
-			m.reportTargetFailure(proxyURI, targetKey)
-			upstreamStats.FailedRequests.Add(1)
-			attemptErrors = append(attemptErrors, fmt.Errorf("attempt %d through %s: %w", attempt, proxyURI, dialErr))
-			continue
-		}
-		if deadlineErr := remoteConn.SetDeadline(time.Time{}); deadlineErr != nil {
-			remoteConn.Close()
-			m.reportTargetFailure(proxyURI, targetKey)
-			upstreamStats.FailedRequests.Add(1)
-			attemptErrors = append(attemptErrors, fmt.Errorf("clear deadline through %s: %w", proxyURI, deadlineErr))
-			remoteConn = nil
-			continue
-		}
-		break
-	}
-
-	if remoteConn == nil {
-		GlobalRequestStats.FailedRequests.Add(1)
-		badGateWay(w, fmt.Sprintf("[MITM] tunnelHTTPS failed after %d upstream attempt(s): %v", len(attemptErrors), errors.Join(attemptErrors...)))
+	upstreamProto, err := m.tryUpstreams(r, observation, func(p *url.URL) error {
+		var dialErr error
+		remoteConn, dialErr = m.dialTunnel(r.Context(), p, "tcp", targetAddr)
+		return dialErr
+	})
+	if err != nil {
+		badGateWay(w, "Failed to establish upstream tunnel")
 		return
 	}
-
-	clientConn, _, err := w.(http.Hijacker).Hijack()
+	upstreamStats := GlobalUpstreamStats.Get(upstreamProto)
+	clientConn, buffered, err := http.NewResponseController(w).Hijack()
 	if err != nil {
 		remoteConn.Close()
-		GlobalRequestStats.FailedRequests.Add(1)
+		observation.failures = append(observation.failures, "client_hijack")
 		upstreamStats.FailedRequests.Add(1)
-		badGateWay(w, fmt.Sprintf("[MITM] tunnelHTTPS hijack error: %s", err))
+		badGateWay(w, "Failed to take over connection")
 		return
 	}
-
-	GlobalRequestStats.SuccessRequests.Add(1)
+	deadline, _ := r.Context().Deadline()
+	err = clientConn.SetWriteDeadline(deadline)
+	if err == nil {
+		_, err = io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n")
+	}
+	if err == nil {
+		err = clientConn.SetWriteDeadline(time.Time{})
+	}
+	if err != nil {
+		clientConn.Close()
+		remoteConn.Close()
+		upstreamStats.FailedRequests.Add(1)
+		observation.failures = append(observation.failures, "client_write")
+		return
+	}
+	observation.success = true
 	upstreamStats.SuccessRequests.Add(1)
-	clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
 
 	// BUG-FIX: 之前 io.Copy 直接搬运数据没有统计字节数，导致 HTTPS 隧道模式流量不增长
 	go func() {
-		io.Copy(&trafficCountingWriter{inner: remoteConn, upstreamProtocol: upstreamProto}, clientConn)
+		io.Copy(&trafficCountingWriter{inner: remoteConn, upstreamProtocol: upstreamProto}, buffered.Reader)
 		remoteConn.Close()
 	}()
 	go func() {

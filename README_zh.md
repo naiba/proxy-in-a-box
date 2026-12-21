@@ -111,11 +111,12 @@ enable_mitm: false
 
 # 上游代理容错（均可省略，以下为默认值）
 upstream:
-  max_attempts: 3              # GET/HEAD/OPTIONS/TRACE 及 HTTPS CONNECT 最多尝试的不同出口数
-  connect_timeout: 5s          # 连接上游代理的超时
+  max_attempts: 5              # 无请求体的 GET/HEAD/OPTIONS/TRACE 及 CONNECT 建连，最多 10 个不同出口
+  connect_timeout: 3s          # 连接上游代理的超时
   handshake_timeout: 7s        # CONNECT/SOCKS/TLS 握手超时
   response_header_timeout: 12s # 等待响应头超时
-  request_timeout: 20s         # 单次 HTTP 上游请求总超时
+  request_timeout: 20s         # 单次 HTTP 上游请求超时
+  total_timeout: 20s           # 所有尝试共享的 HTTP 转发或 CONNECT 建连预算，不限制已建立的隧道
   target_failure_ttl: 10m      # 代理与特定目标组合失败后的熔断时间
 
 # 代理健康检查（均可省略，以下为默认值）
@@ -144,6 +145,16 @@ moli:
 ```
 
 失败端点会按 30 分钟、2 小时、6 小时、24 小时逐级退避；代理源重复返回同一不可用端点时也会遵守该退避，避免反复消耗服务器流量。
+
+### 代理请求与故障隔离
+
+上游最多尝试 5 个不同出口。只有无请求体的安全方法和未建立的 CONNECT 隧道可重试。普通 HTTP 响应（包括 403、429 和 5xx）原样转发，不因状态码重放请求。代理要求认证（407）时隔离该端点；CONNECT 目标拒绝仅熔断对应代理与目标组合。
+
+同一协议、IP 和端口在一小时内连续两次独立连接或握手失败后暂停调度；重叠请求合并计数，成功建连或复检通过会清零。冷却一分钟后由下一轮例行复检处理，成功才恢复。不会因业务连接失败封锁整个 IP。客户端取消和总预算耗尽不惩罚代理。
+
+`/api/stats` 的 `request_stats.diagnostics` 提供启动以来的 `all` 和最近 60 个自然分钟的 `recent_60m`。成功指完成 HTTP 转发或建立 CONNECT 隧道，不代表目标返回 2xx。`success_by_attempt` 第一项为首次尝试成功数。`failure_reasons` 包括重试挽回的错误；`retries_exhausted` 和 `budget_expired` 按请求计数。P50/P95/P99 为毫秒级直方图近似上界，含失败和重试，不计隧道存活时间。
+
+### 候选验证调度
 
 抓取间隔从本轮开始计时，抓取超时错过的周期会跳过，不并发抓同一个源。即使验证线程全部忙碌，抓取仍可继续。每个源只保留一批去重后的待检候选，成功抓取的新结果替换旧批次中尚未送检的部分；抓取失败时保留原批次。各非空源轮流送检，每次一个。最近 256 次验证的命中率只用于展示，不改变上限或顺序。
 

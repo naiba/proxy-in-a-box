@@ -40,6 +40,9 @@ func retryBackoffForFailure(failures int) time.Duration {
 type proxyEntry struct {
 	p *proxyinabox.Proxy
 	n int64
+	// Guarded by proxies.l; scoped to this exact protocol/IP/port.
+	lastDialFailure time.Time
+	lastDialSuccess time.Time
 }
 
 // atomicAddN 原子增加 n 字段，防止并发竞态
@@ -328,7 +331,7 @@ func (c *MemCache) UpsertProxy(p proxyinabox.Proxy) error {
 	// BUG-FIX: 持锁下检查锁定状态，防止 TOCTOU 竞态。必须在锁内检查，
 	// 确保 IsIPLocked 和 DB.Save 之间的时间窗口内不会被其他 goroutine 锁定。
 	if c.IsIPLocked(p.IP) {
-		return fmt.Errorf("ip %s is locked, rejecting upsert", p.IP)
+		return fmt.Errorf("%w: %s", proxyinabox.ErrIPLocked, p.IP)
 	}
 
 	// BUG-FIX: 空 protocol 统一为 "http"，否则 uniqueIndex 会将 "" 和 "http"
@@ -411,6 +414,7 @@ func (c *MemCache) MarkVerifySuccess(p proxyinabox.Proxy, delay int64, verifyTim
 			e.p.ConsecutiveFailures = 0
 			e.p.Delay = delay
 			e.p.LastVerify = verifyTime
+			e.lastDialFailure = time.Time{}
 			e.p.NextVerifyAt = time.Time{}
 			if deepVerified {
 				e.p.LastDeepVerify = verifyTime
@@ -469,6 +473,31 @@ func (c *MemCache) MarkVerifyFailed(p proxyinabox.Proxy) int {
 }
 
 func (c *MemCache) MarkProxyUnavailable(proxyURI string) {
+	c.quarantineEndpoint(proxyURI, time.Time{})
+}
+
+// RecordEndpointResult is called only for a successful connection or a
+// proxy-side transport failure, never for a target rejection or cancellation.
+// Returns true only when this call opened a new circuit.
+func (c *MemCache) RecordEndpointResult(uri string, started time.Time, success bool) bool {
+	if !success {
+		return c.quarantineEndpoint(uri, started)
+	}
+	c.proxies.l.Lock()
+	defer c.proxies.l.Unlock()
+	for _, entry := range c.proxies.pl {
+		if entry.p.URI() == uri {
+			entry.lastDialSuccess = time.Now()
+			entry.lastDialFailure = time.Time{}
+			break
+		}
+	}
+	return false
+}
+
+// Authentication failures (zero start) retain the normal quarantine policy.
+// For transient failures require two separate failed dials within an hour.
+func (c *MemCache) quarantineEndpoint(proxyURI string, started time.Time) bool {
 	c.failureMu.Lock()
 	defer c.failureMu.Unlock()
 
@@ -477,23 +506,39 @@ func (c *MemCache) MarkProxyUnavailable(proxyURI string) {
 
 	var proxyID uint
 	for _, entry := range c.proxies.pl {
-		if entry.p.URI() == proxyURI {
-			proxyID = entry.p.ID
-			break
+		if entry.p.URI() != proxyURI {
+			continue
 		}
+		if !started.IsZero() {
+			// Ignore a late failure from before recovery, and coalesce
+			// overlapping requests into a single observation.
+			if started.Before(entry.p.LastVerify) || started.Before(entry.lastDialSuccess) || started.Before(entry.lastDialFailure) {
+				return false
+			}
+			if entry.lastDialFailure.IsZero() || time.Since(entry.lastDialFailure) > time.Hour {
+				entry.lastDialFailure = time.Now()
+				return false
+			}
+		}
+		proxyID = entry.p.ID
+		break
 	}
 	if proxyID == 0 {
-		return
+		return false
 	}
 
 	var stored proxyinabox.Proxy
 	if err := proxyinabox.DB.Select("id", "consecutive_failures").Where("id = ?", proxyID).First(&stored).Error; err != nil {
 		fmt.Printf("[PIAB] proxy [❎] load %s for quarantine: %v\n", proxyURI, err)
-		return
+		return false
 	}
 	failures := stored.ConsecutiveFailures + 1
 	verifyTime := time.Now()
 	retryAt := verifyTime.Add(retryBackoffForFailure(failures))
+	if !started.IsZero() {
+		// Reuse the bounded routine queue on its next sweep after cooldown.
+		retryAt = verifyTime.Add(time.Minute)
+	}
 	result := proxyinabox.DB.Model(&proxyinabox.Proxy{}).Where("id = ?", proxyID).Updates(map[string]interface{}{
 		"available":            false,
 		"consecutive_failures": failures,
@@ -502,16 +547,17 @@ func (c *MemCache) MarkProxyUnavailable(proxyURI string) {
 	})
 	if result.Error != nil {
 		fmt.Printf("[PIAB] proxy [❎] quarantine %s: %v\n", proxyURI, result.Error)
-		return
+		return false
 	}
 	if result.RowsAffected != 1 {
 		fmt.Printf("[PIAB] proxy [⚠️] cannot quarantine missing proxy %s\n", proxyURI)
-		return
+		return false
 	}
 
 	c.proxyRetryAfter.Store(proxyURI, retryAt)
 	c.removeByURIFromCacheLocked(proxyURI)
-	fmt.Printf("[PIAB] proxy [⚠️] quarantined %s until %s after an upstream authentication/forbidden response\n", proxyURI, retryAt.Format(time.RFC3339))
+	fmt.Printf("[PIAB] proxy [⚠️] quarantined %s until %s\n", proxyURI, retryAt.Format(time.RFC3339))
+	return true
 }
 
 func (c *MemCache) RecordFailure(ip string) bool {
