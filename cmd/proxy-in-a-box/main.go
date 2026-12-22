@@ -157,10 +157,7 @@ var rootCmd = &cobra.Command{
 		// 每 5 分钟拉取一次，确保过期代理能及时被重新验证；前一轮尚未
 		// 完成时跳过本轮，避免重复投递陈旧代理。
 		verifyCronJob := skipIfStillRunning(crawler.Verify)
-		if _, err := c.AddJob("@every 5m", verifyCronJob); err != nil {
-			fmt.Println("[PIAB] cron [❎] add verify job:", err)
-			os.Exit(1)
-		}
+		c.Schedule(cron.Every(service.VerificationPollInterval), verifyCronJob)
 		// 每天凌晨清理超过 6 个月未验证的陈旧代理记录
 		c.AddFunc("0 0 3 * * *", crawler.CleanupStaleProxies)
 		c.Start()

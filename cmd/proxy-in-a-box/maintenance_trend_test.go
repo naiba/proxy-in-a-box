@@ -13,7 +13,7 @@ func TestBacklogTrendRequiresTenMinutesAndThreeSamples(t *testing.T) {
 	history := &backlogHistory{}
 	old := service.MaintenanceStats{HealthyDue: 10, QuarantinedWaiting: 2}
 	mid := service.MaintenanceStats{HealthyDue: 12, QuarantinedWaiting: 4}
-	current := service.MaintenanceStats{HealthyDue: 15, QuarantinedWaiting: 6}
+	current := service.MaintenanceStats{HealthyDue: 15, Overdue: 2, QuarantinedWaiting: 6}
 	history.record(now.Add(-10*time.Minute), old)
 	if history.trend(now, current).Ready {
 		t.Fatal("one sample cannot establish a trend")
@@ -33,8 +33,51 @@ func TestBacklogTrendRequiresTenMinutesAndThreeSamples(t *testing.T) {
 	}
 }
 
+func TestGrowingBatchesWithinPollWindowAreNotStalled(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	h := &backlogHistory{}
+	h.record(now.Add(-10*time.Minute), service.MaintenanceStats{HealthyDue: 56})
+	h.record(now.Add(-5*time.Minute), service.MaintenanceStats{QuarantinedReady: 73})
+	m := maintenanceSnapshot{
+		MaintenanceStats: service.MaintenanceStats{HealthyDue: 16, QuarantinedReady: 92, OldestDueSeconds: 182},
+		RecentChecks:     crawler.VerificationStats{RoutineSuccess: 127, RoutineFailure: 954},
+	}
+	m.Trend = h.trend(now, m.MaintenanceStats)
+	if !m.Trend.Ready || m.Trend.DueDelta != 52 || !m.Trend.DueGrowing || m.Trend.DueStalled {
+		t.Fatalf("growth is informational when prior batches drained: %+v", m.Trend)
+	}
+	if got := classifyMaintenance(m, 303); got.Due != "green" || got.Checks != "neutral" {
+		t.Fatalf("normal batches misclassified: %+v", got)
+	}
+	m.RecentChecks.RoutineSuccess = 0
+	if got := classifyMaintenance(m, 303); got.Checks != "red" || got.Due != "green" {
+		t.Fatalf("an actual verification outage must remain visible: %+v", got)
+	}
+}
+
+func TestOverdueSeverityCountsOnlyMissedChecks(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	h := &backlogHistory{}
+	for _, age := range []time.Duration{10 * time.Minute, 5 * time.Minute} {
+		h.record(now.Add(-age), service.MaintenanceStats{HealthyDue: 200})
+	}
+	for _, tc := range []struct {
+		available, overdue int64
+		want               string
+	}{
+		{0, 0, "green"}, {0, 1, "yellow"}, {50, 19, "yellow"}, {50, 20, "red"},
+		{303, 60, "yellow"}, {303, 61, "red"}, {303, 0, "green"},
+	} {
+		m := maintenanceSnapshot{MaintenanceStats: service.MaintenanceStats{HealthyDue: 100, QuarantinedReady: 100, Overdue: tc.overdue}}
+		m.Trend = h.trend(now, m.MaintenanceStats)
+		if got := classifyMaintenance(m, tc.available); got.Due != tc.want || m.Trend.DueGrowing || m.Trend.DueStalled != (tc.overdue > 0) {
+			t.Errorf("%+v: levels %+v, trend %+v", tc, got, m.Trend)
+		}
+	}
+}
+
 func TestClassifyMaintenanceSeparatesNormalAndAbnormalStates(t *testing.T) {
-	m := maintenanceSnapshot{MaintenanceStats: service.MaintenanceStats{HealthyDue: 15, QuarantinedWaiting: 6},
+	m := maintenanceSnapshot{MaintenanceStats: service.MaintenanceStats{HealthyDue: 15, Overdue: 1, QuarantinedWaiting: 6},
 		Trend:       backlogTrend{Ready: true, DueStalled: true, DueGrowing: true, WaitingGrowing: true, WaitingBaseline: 2},
 		SourceTotal: 3, SourceErrors: 1, SourcePending: 1,
 		RecentChecks: crawler.VerificationStats{RoutineSuccess: 8, RoutineFailure: 2, CandidateFailure: 100},
@@ -52,6 +95,7 @@ func TestClassifyMaintenanceSeparatesNormalAndAbnormalStates(t *testing.T) {
 	}
 
 	m.HealthyDue = 25
+	m.Overdue = 20
 	m.QuarantinedWaiting = 30
 	m.SourceErrors = 2
 	m.SourcePending = 0

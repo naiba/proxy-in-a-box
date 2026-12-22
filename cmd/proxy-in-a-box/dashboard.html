@@ -136,7 +136,7 @@ tr:hover td{background:#ffffff06}
 
   <div class="section"><h2>Maintenance</h2></div>
   <div class="stats">
-    <div class="stat-card status-gray" id="cardChecksDue" title="Endpoints ready for a periodic health check; actively blocked IPs are excluded"><div class="label">Checks Due <span class="status-pill" id="statusChecksDue">Collecting</span></div><div class="value" id="statChecksDue">—</div><div class="sub" id="statChecksDueSub">healthy / retry ready</div></div>
+    <div class="stat-card status-gray" id="cardChecksDue" title="Checks become overdue after 10 minutes of eligibility. Time under an IP lock does not count."><div class="label">Checks Due <span class="status-pill" id="statusChecksDue">Collecting</span></div><div class="value" id="statChecksDue">—</div><div class="sub" id="statChecksDueSub">healthy / retry ready</div><div class="sub" id="statChecksDueAge"></div></div>
     <div class="stat-card status-neutral" id="cardWaiting" title="Quarantined endpoints waiting for their retry time or IP lock to expire"><div class="label">Waiting for Retry <span class="status-pill" id="statusWaiting">Expected</span></div><div class="value" id="statWaiting">—</div><div class="sub" id="statWaitingSub">quarantined endpoints</div></div>
     <div class="stat-card status-gray" id="cardSourceHealth" title="Latest fetch state of configured proxy sources"><div class="label">Source Health <span class="status-pill" id="statusSourceHealth">Collecting</span></div><div class="value" id="statSourceHealth">—</div><div class="sub" id="statSourceHealthSub">errors / pending / total</div></div>
     <div class="stat-card status-gray" id="cardHealthChecks" title="Periodic health-check outcomes in the last 60 minutes; candidate checks are shown separately"><div class="label">Routine Checks <span class="status-pill" id="statusHealthChecks">Collecting</span></div><div class="value" id="statHealthChecks">—</div><div class="sub">success / failed (last 60m)</div><div class="sub" id="statHealthChecksSub">source candidates: —</div></div>
@@ -255,6 +255,8 @@ tr:hover td{background:#ffffff06}
     var byUpstream=rs.by_upstream||{};
     document.getElementById('statRequests').textContent=rsTotal.total_requests||0;
     var rate=rsTotal.success_rate||0;
+    var age=m.oldest_due_seconds||0;
+    document.getElementById('statChecksDueAge').textContent=m.overdue==null?'':'Overdue (≥10m): '+m.overdue+' · oldest due: '+Math.floor(age/60)+'m '+age%60+'s';
     var reqBadges='';
     var upKeys=Object.keys(byUpstream).sort();
     for(var ui=0;ui<upKeys.length;ui++){
@@ -323,10 +325,11 @@ tr:hover td{background:#ffffff06}
       '<br>responses: '+formatBytes(cr.response_bytes_average_60s||0)+'/s; throttled: '+(cr.rate_limited||0)+
       '<br>failures — timeout: '+(failures.timeout||0)+', network: '+(failures.network||0)+', response: '+(failures.response||0)+', IP mismatch: '+(failures.ip_mismatch||0)+', TLS: '+(failures.tls_probe||0)+
       '<br>skipped — duplicate: '+(skipped.duplicate||0)+', locked: '+(skipped.ip_locked||0)+', available: '+(skipped.already_available||0)+', backoff: '+(skipped.backoff||0);
-    var routineBlocked=(cr.routine_waiting_for_slot||0)>0||((cr.routine_queue_capacity||0)>0&&(cr.routine_queue||0)>=(cr.routine_queue_capacity||0));
+    var routineBusy=(cr.routine_waiting_for_slot||0)>0||((cr.routine_queue_capacity||0)>0&&(cr.routine_queue||0)>=(cr.routine_queue_capacity||0));
     var candidateFull=(cr.candidate_queue_capacity||0)>0&&(cr.candidate_queue||0)>=(cr.candidate_queue_capacity||0);
-    paintStatus('cardValidation','statusValidation',routineBlocked?'red':(candidateFull?'yellow':'green'));
-    document.getElementById('statusValidation').textContent=routineBlocked?'Routine backlog':(candidateFull?'Candidate backlog':'Healthy');
+    var routineBacklog=levels.due==='red'||levels.due==='yellow';
+    paintStatus('cardValidation','statusValidation',routineBacklog?levels.due:(candidateFull?'yellow':routineBusy?'neutral':'green'));
+    document.getElementById('statusValidation').textContent=routineBacklog?'Routine backlog':(candidateFull?'Candidate backlog':routineBusy?'Routine busy':'Healthy');
     if(stats.version)document.getElementById('versionFooter').textContent='Proxy-in-a-Box '+stats.version;
   }
 

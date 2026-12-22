@@ -180,6 +180,95 @@ func TestGetMaintenanceStats_MatchesEligibleProxiesAndLocks(t *testing.T) {
 	}
 }
 
+func TestMaintenanceAgeStartsWhenVerificationBecomesEligible(t *testing.T) {
+	previous := proxyinabox.Config.Verification.Interval
+	const interval = 4 * time.Hour
+	proxyinabox.Config.Verification.Interval = interval
+	t.Cleanup(func() { proxyinabox.Config.Verification.Interval = previous })
+	now := time.Date(2026, time.January, 2, 12, 0, 0, 0, time.UTC)
+	cutoff := now.Add(-10 * time.Minute)
+	for _, tc := range []struct {
+		name                string
+		healthy             bool
+		last, retry, unlock time.Time
+		want                MaintenanceStats
+	}{
+		{name: "healthy at exact freshness boundary", healthy: true, last: now.Add(-interval)},
+		{name: "healthy within grace", healthy: true, last: cutoff.Add(-interval + time.Nanosecond), want: MaintenanceStats{HealthyDue: 1, OldestDueSeconds: 599}},
+		{name: "healthy missed two scans", healthy: true, last: cutoff.Add(-interval), want: MaintenanceStats{HealthyDue: 1, OldestDueSeconds: 600, Overdue: 1}},
+		{name: "retry due now", retry: now, want: MaintenanceStats{QuarantinedReady: 1}},
+		{name: "retry deferred", retry: now.Add(time.Minute), want: MaintenanceStats{QuarantinedWaiting: 1}},
+		{name: "retry missed two scans", retry: cutoff, want: MaintenanceStats{QuarantinedReady: 1, OldestDueSeconds: 600, Overdue: 1}},
+		{name: "locked retry", retry: cutoff, unlock: now.Add(time.Second), want: MaintenanceStats{QuarantinedWaiting: 1}},
+		{name: "just unlocked", retry: cutoff, unlock: now, want: MaintenanceStats{QuarantinedReady: 1}},
+		{name: "recently unlocked healthy", healthy: true, last: cutoff.Add(-interval), unlock: now.Add(-time.Minute), want: MaintenanceStats{HealthyDue: 1, OldestDueSeconds: 60}},
+		{name: "retry later than unlock", retry: cutoff, unlock: cutoff.Add(-time.Hour), want: MaintenanceStats{QuarantinedReady: 1, OldestDueSeconds: 600, Overdue: 1}},
+		{name: "unscheduled retry", want: MaintenanceStats{QuarantinedReady: 1, OldestDueSeconds: 30}},
+		{name: "never checked", healthy: true, want: MaintenanceStats{HealthyDue: 1, OldestDueSeconds: 30}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupTestDB(t)
+			p := proxyinabox.Proxy{IP: "192.0.2.45", Port: "8080", Protocol: "http", LastVerify: tc.last, NextVerifyAt: tc.retry}
+			p.UpdatedAt = now.Add(-30 * time.Second)
+			if err := db.Create(&p).Error; err != nil {
+				t.Fatal(err)
+			}
+			if !tc.healthy {
+				if err := db.Model(&p).UpdateColumn("available", false).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !tc.unlock.IsZero() {
+				if err := db.Create(&proxyinabox.BlockedIP{IP: p.IP, LockedUntil: tc.unlock}).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			ps := ProxyService{DB: db}
+			if got, err := ps.maintenanceStatsAt(now); err != nil || got != tc.want {
+				t.Fatalf("got %+v, error %v; want %+v", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestMaintenanceSnapshotRecoveryAndQueryFailure(t *testing.T) {
+	db := setupTestDB(t)
+	ps := ProxyService{DB: db}
+	now := time.Now()
+	p := proxyinabox.Proxy{IP: "192.0.2.31", Port: "8080", Protocol: "http", LastVerify: now.Add(-proxyVerifyInterval() - 15*time.Minute)}
+	if err := db.Create(&p).Error; err != nil {
+		t.Fatal(err)
+	}
+	retry := proxyinabox.Proxy{IP: p.IP, Port: "8081", Protocol: "http", NextVerifyAt: now.Add(-time.Minute)}
+	if err := db.Create(&retry).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&retry).Update("available", false).Error; err != nil {
+		t.Fatal(err)
+	}
+	check := func(want MaintenanceStats) {
+		t.Helper()
+		if got, err := ps.maintenanceStatsAt(now); err != nil || got != want {
+			t.Fatalf("got %+v error %v; want %+v", got, err, want)
+		}
+	}
+	check(MaintenanceStats{HealthyDue: 1, QuarantinedReady: 1, OldestDueSeconds: 900, Overdue: 1})
+	if err := db.Model(&p).Update("last_verify", now).Error; err != nil {
+		t.Fatal(err)
+	}
+	check(MaintenanceStats{QuarantinedReady: 1, OldestDueSeconds: 60})
+	if err := db.Delete(&retry).Error; err != nil {
+		t.Fatal(err)
+	}
+	check(MaintenanceStats{})
+	if err := db.Migrator().DropTable(&proxyinabox.BlockedIP{}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ps.maintenanceStatsAt(now); err == nil || got != (MaintenanceStats{}) {
+		t.Fatalf("failed query returned partial stats: %+v, %v", got, err)
+	}
+}
+
 func TestIsUnVerified_RefreshesCurrentState(t *testing.T) {
 	db := setupTestDB(t)
 	p := proxyinabox.Proxy{

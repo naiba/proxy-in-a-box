@@ -41,7 +41,7 @@ func TestMaintenanceSummary_SourceStateAndJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, field := range []string{"healthy_due", "quarantined_ready", "quarantined_waiting", "source_errors", "checks", "checks_recent_60m", "trend", "levels"} {
+	for _, field := range []string{"healthy_due", "quarantined_ready", "quarantined_waiting", "overdue", "oldest_due_seconds", "source_errors", "checks", "checks_recent_60m", "trend", "levels"} {
 		if !strings.Contains(string(data), `"`+field+`"`) {
 			t.Errorf("missing dashboard JSON field %q: %s", field, data)
 		}
@@ -49,7 +49,7 @@ func TestMaintenanceSummary_SourceStateAndJSON(t *testing.T) {
 }
 
 func TestDashboardDisplaysMaintenanceStats(t *testing.T) {
-	for _, id := range []string{"statChecksDue", "statWaiting", "statSourceHealth", "statHealthChecks", "statusChecksDue", "statusWaiting", "statusSourceHealth", "statusHealthChecks", "statRuntime", "statValidation", "statusValidation", "routingInUse", "routingLimits", "preferredCount", "regularCount", "explorationCount", "degradedCount", "preferredActivity", "regularActivity", "explorationActivity", "degradedActivity"} {
+	for _, id := range []string{"statChecksDue", "statChecksDueAge", "statWaiting", "statSourceHealth", "statHealthChecks", "statusChecksDue", "statusWaiting", "statusSourceHealth", "statusHealthChecks", "statRuntime", "statValidation", "statusValidation", "routingInUse", "routingLimits", "preferredCount", "regularCount", "explorationCount", "degradedCount", "preferredActivity", "regularActivity", "explorationActivity", "degradedActivity"} {
 		if !strings.Contains(dashboardHTML, `id="`+id+`"`) {
 			t.Errorf("dashboard missing %s", id)
 		}

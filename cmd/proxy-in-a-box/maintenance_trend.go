@@ -9,8 +9,8 @@ import (
 )
 
 const (
-	maintenanceSampleInterval = 5 * time.Minute
-	maintenanceTrendWindow    = 10 * time.Minute
+	maintenanceSampleInterval = service.VerificationPollInterval
+	maintenanceTrendWindow    = 2 * maintenanceSampleInterval
 )
 
 type backlogSample struct {
@@ -70,7 +70,7 @@ func (h *backlogHistory) trend(now time.Time, current service.MaintenanceStats) 
 		Ready:           true,
 		DueDelta:        due - old.due,
 		WaitingDelta:    current.QuarantinedWaiting - old.waiting,
-		DueStalled:      due > 0 && old.due > 0 && mid.due >= old.due && due >= mid.due,
+		DueStalled:      current.Overdue > 0,
 		DueGrowing:      due > old.due && mid.due >= old.due && due >= mid.due,
 		WaitingGrowing:  mid.waiting > old.waiting && current.QuarantinedWaiting > mid.waiting,
 		WaitingBaseline: old.waiting,
@@ -117,9 +117,11 @@ func classifyMaintenance(m maintenanceSnapshot, available int64) maintenanceLeve
 		levels.Due = "green"
 	case !m.Trend.Ready:
 		levels.Due = "gray"
-	case m.Trend.DueStalled && m.Trend.DueGrowing && due >= maxInt64(20, available/5):
+	// Successive batches can grow even if each previous batch drained.
+	// Only count endpoints that missed two full polling intervals.
+	case m.Overdue >= maxInt64(20, (available+4)/5):
 		levels.Due = "red"
-	case m.Trend.DueStalled:
+	case m.Overdue > 0:
 		levels.Due = "yellow"
 	default:
 		levels.Due = "green"
