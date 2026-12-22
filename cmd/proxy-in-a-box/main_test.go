@@ -49,7 +49,7 @@ func TestMaintenanceSummary_SourceStateAndJSON(t *testing.T) {
 }
 
 func TestDashboardDisplaysMaintenanceStats(t *testing.T) {
-	for _, id := range []string{"statChecksDue", "statChecksDueAge", "statWaiting", "statSourceHealth", "statHealthChecks", "statusChecksDue", "statusWaiting", "statusSourceHealth", "statusHealthChecks", "statRuntime", "statValidation", "statusValidation", "routingInUse", "routingLimits", "preferredCount", "regularCount", "explorationCount", "degradedCount", "preferredActivity", "regularActivity", "explorationActivity", "degradedActivity"} {
+	for _, id := range []string{"statChecksDue", "statChecksDueAge", "statWaiting", "statSourceHealth", "statHealthChecks", "statusChecksDue", "statusWaiting", "statusSourceHealth", "statusHealthChecks", "statRuntime", "statValidation", "statusValidation", "routingScores", "routingInUse", "routingLimits", "preferredCount", "regularCount", "explorationCount", "degradedCount", "preferredActivity", "regularActivity", "explorationActivity", "degradedActivity"} {
 		if !strings.Contains(dashboardHTML, `id="`+id+`"`) {
 			t.Errorf("dashboard missing %s", id)
 		}

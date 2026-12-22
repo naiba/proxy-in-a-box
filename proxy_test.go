@@ -104,6 +104,19 @@ func TestMigrateDBAddsAvailabilityAndDeduplicatesLegacyProxies(t *testing.T) {
 	if !migrated[0].Available {
 		t.Fatal("legacy proxy should default to available after migration")
 	}
+	if !db.Migrator().HasColumn(&Proxy{}, "RoutingScore") || migrated[0].RoutingScore != "" {
+		t.Fatal("legacy proxy must start without business evidence")
+	}
+	if err := db.Model(&migrated[0]).UpdateColumn("routing_score", `{"version":1}`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateDB(db); err != nil {
+		t.Fatal(err)
+	}
+	var reloaded Proxy
+	if err := db.First(&reloaded, migrated[0].ID).Error; err != nil || reloaded.RoutingScore != `{"version":1}` {
+		t.Fatalf("repeat migration changed score: %q, %v", reloaded.RoutingScore, err)
+	}
 	if migrated[0].LastDeepVerify.IsZero() || !migrated[0].LastDeepVerify.Equal(migrated[0].LastVerify) {
 		t.Fatalf("legacy deep verification = %v, want last verification %v", migrated[0].LastDeepVerify, migrated[0].LastVerify)
 	}
@@ -169,6 +182,13 @@ func TestMigrateDBDefersLegacyQuarantinedProxies(t *testing.T) {
 	}
 	if !migrated.LastDeepVerify.Equal(lastVerify) {
 		t.Fatalf("LastDeepVerify = %v, want %v", migrated.LastDeepVerify, lastVerify)
+	}
+	if err := migrateDB(db); err != nil {
+		t.Fatal(err)
+	}
+	var reloaded Proxy
+	if err := db.First(&reloaded, migrated.ID).Error; err != nil || reloaded.Available || !reloaded.NextVerifyAt.Equal(migrated.NextVerifyAt) || !reloaded.LastDeepVerify.Equal(lastVerify) {
+		t.Fatalf("repeat migration changed quarantine or verification dates: %+v, %v", reloaded, err)
 	}
 }
 

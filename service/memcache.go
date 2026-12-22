@@ -159,6 +159,7 @@ func (c *MemCache) load() {
 	c.proxies.l.Lock()
 	for i := range ps {
 		uri := ps[i].URI()
+		c.business.restoreScore(uri, ps[i].RoutingScore, now)
 		c.proxies.pl = append(c.proxies.pl, &proxyEntry{p: &ps[i], uri: uri})
 		c.proxies.index[uri] = struct{}{}
 	}
@@ -387,9 +388,14 @@ func (c *MemCache) UpsertProxy(p proxyinabox.Proxy) error {
 
 	// BUG-FIX: 先查 DB 中是否已有相同 (IP, Port, Protocol) 的记录。
 	// 若有则复用其主键以触发 UPDATE 而非 INSERT，避免 uniqueIndex 冲突。
+	// Never accept a checkpoint supplied by a candidate or an old snapshot.
+	p.RoutingScore = ""
 	var existing proxyinabox.Proxy
 	if err := proxyinabox.DB.Where("ip = ? AND port = ? AND protocol = ?", p.IP, p.Port, p.Protocol).First(&existing).Error; err == nil {
 		p.Model = existing.Model
+		if existing.Available {
+			p.RoutingScore = existing.RoutingScore
+		}
 	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 		return err
 	}
@@ -424,7 +430,9 @@ func (c *MemCache) MarkVerifySuccess(p proxyinabox.Proxy, delay int64, verifyTim
 
 	// BUG-FIX: 用显式 WHERE 定位 DB 记录，避免 p.ID 为零时 GORM 报 "WHERE conditions required"
 	updates := map[string]interface{}{
-		"available":            true,
+		"available": true,
+		// Recovery must not resurrect a checkpoint left by an older writer.
+		"routing_score":        gorm.Expr("CASE WHEN available THEN routing_score END"),
 		"consecutive_failures": 0,
 		"delay":                delay,
 		"last_verify":          verifyTime,
@@ -494,6 +502,7 @@ func (c *MemCache) MarkVerifyFailed(p proxyinabox.Proxy) int {
 	retryAt := verifyTime.Add(retryBackoffForFailure(failures))
 	result := proxyinabox.DB.Model(&proxyinabox.Proxy{}).Where("id = ?", p.ID).Updates(map[string]interface{}{
 		"available":            false,
+		"routing_score":        nil,
 		"consecutive_failures": failures,
 		"last_verify":          verifyTime,
 		"next_verify_at":       retryAt,
@@ -613,6 +622,7 @@ func (c *MemCache) quarantineEndpoint(proxyURI string, started time.Time) bool {
 	}
 	result := proxyinabox.DB.Model(&proxyinabox.Proxy{}).Where("id = ?", proxyID).Updates(map[string]interface{}{
 		"available":            false,
+		"routing_score":        nil,
 		"consecutive_failures": failures,
 		"last_verify":          verifyTime,
 		"next_verify_at":       retryAt,
@@ -653,7 +663,8 @@ func (c *MemCache) RecordFailure(ip string) bool {
 		b.LockedUntil = time.Now().Add(proxyFailureLockDuration)
 		// Publish the IP lock only after both changes commit together.
 		err := proxyinabox.DB.Transaction(func(tx *gorm.DB) error {
-			if err := tx.Model(&proxyinabox.Proxy{}).Where("ip = ?", ip).Update("available", false).Error; err != nil {
+			if err := tx.Model(&proxyinabox.Proxy{}).Where("ip = ?", ip).
+				Updates(map[string]any{"available": false, "routing_score": nil}).Error; err != nil {
 				return err
 			}
 			return tx.Save(&b).Error

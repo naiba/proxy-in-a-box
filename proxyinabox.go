@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/glebarez/sqlite"
@@ -119,26 +120,34 @@ func migrateDB(db *gorm.DB) error {
 		migrator := tx.Migrator()
 		hadNextVerifyAt := false
 		hadLastDeepVerify := false
-		if migrator.HasTable(&Proxy{}) {
-			hadNextVerifyAt = migrator.HasColumn(&Proxy{}, "NextVerifyAt")
-			hadLastDeepVerify = migrator.HasColumn(&Proxy{}, "LastDeepVerify")
-			// Add this independently of the rest of AutoMigrate. Startup queries
-			// depend on it, so a failed migration must never be allowed to look
-			// successful and fail later in MemCache.load.
-			if !migrator.HasColumn(&Proxy{}, "Available") {
-				if err := migrator.AddColumn(&Proxy{}, "Available"); err != nil {
-					return fmt.Errorf("add proxies.available: %w", err)
+		if !migrator.HasTable(&Proxy{}) {
+			if err := migrator.CreateTable(&Proxy{}); err != nil {
+				return err
+			}
+		} else {
+			// Only add missing columns. Rebuilding a legacy SQLite table to
+			// change column types can silently omit columns added via ALTER.
+			stmt := &gorm.Statement{DB: tx}
+			if err := stmt.Parse(&Proxy{}); err != nil {
+				return err
+			}
+			var columns []string
+			if err := tx.Raw("SELECT lower(name) FROM pragma_table_info('proxies')").Scan(&columns).Error; err != nil {
+				return err
+			}
+			hadNextVerifyAt = slices.Contains(columns, "next_verify_at")
+			hadLastDeepVerify = slices.Contains(columns, "last_deep_verify")
+			for _, column := range stmt.Schema.DBNames {
+				if !slices.Contains(columns, column) {
+					if err := migrator.AddColumn(&Proxy{}, column); err != nil {
+						return fmt.Errorf("add proxies.%s: %w", column, err)
+					}
 				}
 			}
 
-			// Older releases allowed duplicate endpoints. Remove them before
-			// AutoMigrate creates idx_proxy_endpoint, normalizing an empty protocol
-			// as HTTP when deciding which row is newest.
-			if migrator.HasColumn(&Proxy{}, "IP") &&
-				migrator.HasColumn(&Proxy{}, "Port") &&
-				migrator.HasColumn(&Proxy{}, "Protocol") &&
-				migrator.HasColumn(&Proxy{}, "DeletedAt") {
-				if err := tx.Exec(`DELETE FROM proxies WHERE id IN (
+			// Deduplicate before creating the endpoint index, treating a blank
+			// legacy protocol as HTTP when deciding which row is newest.
+			if err := tx.Exec(`DELETE FROM proxies WHERE id IN (
 					SELECT id FROM (
 						SELECT id, ROW_NUMBER() OVER (
 							PARTITION BY ip, port, COALESCE(NULLIF(protocol, ''), 'http')
@@ -148,21 +157,24 @@ func migrateDB(db *gorm.DB) error {
 					) AS ranked_proxies
 					WHERE duplicate_number > 1
 				)`).Error; err != nil {
-					return fmt.Errorf("deduplicate legacy proxies: %w", err)
-				}
-				if err := tx.Unscoped().Model(&Proxy{}).
-					Where("protocol = '' OR protocol IS NULL").
-					Update("protocol", "http").Error; err != nil {
-					return fmt.Errorf("normalize legacy proxy protocols: %w", err)
+				return fmt.Errorf("deduplicate legacy proxies: %w", err)
+			}
+			if err := tx.Unscoped().Model(&Proxy{}).
+				Where("protocol = '' OR protocol IS NULL").
+				Update("protocol", "http").Error; err != nil {
+				return fmt.Errorf("normalize legacy proxy protocols: %w", err)
+			}
+			for _, index := range stmt.Schema.ParseIndexes() {
+				if !migrator.HasIndex(&Proxy{}, index.Name) {
+					if err := migrator.CreateIndex(&Proxy{}, index.Name); err != nil {
+						return err
+					}
 				}
 			}
 		}
 
-		if err := tx.AutoMigrate(&Proxy{}, &BlockedIP{}); err != nil {
+		if err := tx.AutoMigrate(&BlockedIP{}); err != nil {
 			return err
-		}
-		if !tx.Migrator().HasColumn(&Proxy{}, "Available") {
-			return fmt.Errorf("proxies.available is missing after migration")
 		}
 		// Avoid a thundering herd on the first startup after introducing retry
 		// scheduling. Existing quarantined rows wait for the initial 30-minute

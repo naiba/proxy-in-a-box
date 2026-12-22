@@ -28,6 +28,8 @@ type Proxy struct {
 	LastDeepVerify      time.Time
 	ConsecutiveFailures int       `gorm:"not null;default:0"`
 	NextVerifyAt        time.Time `gorm:"index"`
+	// Internal checkpoint, never part of the public proxy representation.
+	RoutingScore string `json:"-"`
 }
 
 // ProxyService proxy service

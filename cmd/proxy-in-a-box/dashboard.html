@@ -53,6 +53,7 @@ a{color:var(--blue);text-decoration:none}
 
 /* Section */
 .section{margin:24px 0 12px}
+#routingScores{margin-top:6px;font-size:12px;color:var(--text-dim)}
 .section h2{font-family:var(--mono);font-size:13px;font-weight:600;color:var(--text-dim);text-transform:uppercase;letter-spacing:1.5px}
 
 /* Tables */
@@ -125,7 +126,7 @@ tr:hover td{background:#ffffff06}
     <div class="stat-card"><div class="label">Canceled after</div><div class="sub" id="cancellationTimes"></div><div class="sub" id="cancellationAttempts"></div></div>
   </div>
 
-  <div class="section"><h2>Business exit routing · since start</h2></div>
+  <div class="section"><h2>Business exit routing · activity since start</h2><div id="routingScores" title="Scores retain their age across restarts. Only changes are written."></div></div>
   <div class="stats">
     <div class="stat-card"><div class="label">Connections in use</div><div class="value" id="routingInUse">—</div><div class="sub" id="routingLimits"></div></div>
     <div class="stat-card"><div class="label">Preferred exits</div><div class="value" id="preferredCount">—</div><div class="sub" id="preferredActivity"></div></div>
@@ -282,6 +283,10 @@ tr:hover td{background:#ffffff06}
     document.getElementById('recentHedges').textContent=(recent.hedge_wins||0)+' / '+(recent.hedged_dials||0);
     var adaptive=policy.adaptive_hedge_ms, routing=stats.routing||{}, tiers=routing.tiers||{};
     document.getElementById('hedgePolicy').textContent=adaptive?'Adaptive · up to two simultaneous exits':policy.hedge_delay_ms?'Delay: '+latency(policy.hedge_delay_ms)+' · up to two simultaneous exits':'Disabled';
+    var scores=routing.scores;
+    document.getElementById('routingScores').textContent=scores?
+      'Scores restored at startup: '+scores.restored+' · last score write: '+relTime(scores.last_saved_at)+
+      ' · invalid scores skipped: '+scores.invalid+' · save errors: '+scores.save_errors:'';
     document.getElementById('routingInUse').textContent=routing.in_use??'—';
     document.getElementById('routingLimits').textContent=routing.window_ms?'Per exit: '+routing.per_endpoint_concurrency+' concurrent · '+routing.starts_per_window+' starts per '+latency(routing.window_ms):'';
     ['preferred','regular','exploration','degraded'].forEach(function(tier){

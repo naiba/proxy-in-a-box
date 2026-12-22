@@ -179,6 +179,7 @@ type tierActivity struct {
 }
 
 type RoutingStats struct {
+	Scores           routingScoreStats             `json:"scores"`
 	Tiers            map[routing.Tier]tierActivity `json:"tiers"`
 	InUse            int                           `json:"in_use"`
 	ConcurrencyLimit int                           `json:"per_endpoint_concurrency"`
@@ -187,6 +188,7 @@ type RoutingStats struct {
 }
 
 type businessRouting struct {
+	scores   routingScoreStats
 	history  map[string]*endpointHistory
 	activity map[routing.Tier]tierActivity
 }
@@ -213,7 +215,10 @@ func (c *MemCache) RoutingStats() RoutingStats {
 	c.proxies.l.Lock()
 	defer c.proxies.l.Unlock()
 	now := time.Now()
-	stats := RoutingStats{Tiers: make(map[routing.Tier]tierActivity), ConcurrencyLimit: maxEndpointConnections, StartLimit: maxStartsPerWindow, WindowMS: endpointWindow.Milliseconds()}
+	stats := RoutingStats{
+		Scores: c.business.scores, Tiers: make(map[routing.Tier]tierActivity),
+		ConcurrencyLimit: maxEndpointConnections, StartLimit: maxStartsPerWindow, WindowMS: endpointWindow.Milliseconds(),
+	}
 	for _, tier := range []routing.Tier{routing.Preferred, routing.Regular, routing.Exploration, routing.Degraded} {
 		stats.Tiers[tier] = c.business.activity[tier]
 	}

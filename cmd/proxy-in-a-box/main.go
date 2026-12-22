@@ -158,6 +158,12 @@ var rootCmd = &cobra.Command{
 		// 完成时跳过本轮，避免重复投递陈旧代理。
 		verifyCronJob := skipIfStillRunning(crawler.Verify)
 		c.Schedule(cron.Every(service.VerificationPollInterval), verifyCronJob)
+		saveScores := func() {
+			if err := pool.FlushRoutingScores(); err != nil {
+				fmt.Printf("[PIAB] routing [❎] save scores: %v\n", err)
+			}
+		}
+		c.Schedule(cron.Every(service.RoutingScoreInterval), skipIfStillRunning(saveScores))
 		// 每天凌晨清理超过 6 个月未验证的陈旧代理记录
 		c.AddFunc("0 0 3 * * *", crawler.CleanupStaleProxies)
 		c.Start()
@@ -172,6 +178,8 @@ var rootCmd = &cobra.Command{
 			sig := <-sigCh
 			fmt.Printf("[PIAB] received signal %v, shutting down...\n", sig)
 			c.Stop()
+			// Wait behind any in-flight checkpoint and capture its newer feedback.
+			saveScores()
 			crawler.ReleaseBrowser()
 			os.Exit(0)
 		}()
